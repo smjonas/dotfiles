@@ -15,8 +15,8 @@ const NO_REPO = new Set(["NeoBase", "NeoMatch", "Matcher"]);
 // The fixed spaces, one per kind of work (tabs are the cases in it: a ticket, a customer, an MR).
 // On every start, a missing one is made (in the background) and all of them move to the top in
 // this order, so alt-1.. always reach the same space. A space of the same name (any case) is
-// adopted. my-tabs never lets them close and starts their new tabs in `folder` (relative to
-// home). Their row shows no repo or branch: their terminals are anywhere.
+// adopted. my-tabs never lets them close, and starts their new tabs in `folder` (relative to
+// home) when no terminal is focused to take the folder from. Their row shows no repo or branch: their terminals are anywhere.
 const FIXED = [
   { name: "Development", folder: "Desktop/NeoCargo", color: "ansi4" },
   { name: "Support", folder: "Desktop/NeoCargo", color: "ansi1" },

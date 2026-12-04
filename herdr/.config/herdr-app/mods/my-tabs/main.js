@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, nextCommand, checking } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, nextCommand, checking, focused } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -51,11 +51,14 @@ export default class Tabs extends View {
     });
   }
 
-  // A new tab in the shown space. A fixed space's tabs start in its own folder, not in
-  // wherever its focused terminal has cd'd to, so the space doesn't drift.
+  // A new tab in the shown space, in the folder its focused terminal is in now; with no
+  // terminal focused (a mod pane), a fixed space's own folder, else herdr's default.
   open() {
     const space = spaces().find(s => s.active), fixed = fixedOf(space);
-    run("tab.new", fixed ? { space: space.id, folder: fixed.folder } : {});
+    const here = focused();
+    const cwd = here?.space === space?.id ? here.cwd : null;
+    if (cwd) run("tab.new", { space: space.id, folder: cwd });
+    else run("tab.new", fixed ? { space: space.id, folder: fixed.folder } : {});
   }
 
   // Spaces outlive their tabs: closing a space's only tab swaps it for a fresh
