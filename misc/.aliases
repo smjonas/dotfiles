@@ -58,3 +58,4 @@ alias cu='claude-neocargo "/usage"'
 
 # Work
 alias worktime="$HOME/Desktop/NeoCargo/worktime/worktime"
+alias wt=worktime
