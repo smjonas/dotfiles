@@ -24,7 +24,7 @@ alias g='git'
 alias gs='git status'
 alias gp='git push'
 alias pull='git pull'
-# gb <branch>: switch to <branch>, creating it if needed. A branch that only exists on
+# gb <branch>: switch to <branch>, creating it (after confirmation) if needed. A branch that only exists on
 # origin is fetched first and checked out tracking origin/<branch>. Replaces gco (oh-my-zsh).
 unalias gco gb 2>/dev/null
 gb() {
@@ -37,7 +37,12 @@ gb() {
     if git show-ref --verify --quiet "refs/remotes/origin/$1"; then
       git checkout -b "$1" --track "origin/$1"
     else
-      git checkout -b "$1"
+      printf "Branch '%s' doesn't exist. Create it? [y/N] " "$1"
+      read -r reply
+      case "$reply" in
+        [yY]*) git checkout -b "$1" ;;
+        *) return 1 ;;
+      esac
     fi
   fi
 }
