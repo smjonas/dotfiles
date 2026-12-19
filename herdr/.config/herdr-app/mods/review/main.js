@@ -8,7 +8,7 @@
 //   as threads under their lines, with replies, Resolve and Reopen (see comments.js).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar, TextView } from "gpui-base";
-import { checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, settings, spaces, theme, window } from "herdr";
+import { agents, checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, settings, spaces, theme, window } from "herdr";
 import { cli, findCode, listComments } from "./comments.js";
 import { Chunk, Composer, OWNERS, Thread, badge, fileColor, mono, plainMd, plural } from "./parts.js";
 
@@ -27,6 +27,10 @@ function perfLog(line) {
     .catch((e) => perfLines.push(`log write failed: ${e}`)).finally(() => { perfQueued = false; });
 }
 const BASES = ["origin/dev", "origin/main", "origin/master"];
+// Sending the comments to Claude: the command it gets, and which session got them last, per checkout and branch.
+const COMMAND = "/review-comments";
+const TARGETS = () => `${home()}/.config/herdr-app/data/review-targets.json`;
+const BUSY = new Set(["working", "blocked"]);
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_COMMITS = 40;
 const MAX_ROWS = 40000;
@@ -116,6 +120,8 @@ function repoName(root) {
   const dir = at >= 0 && parts[at - 1] === "Desktop" && parts[at + 1] ? parts[at + 1] : parts[parts.length - 1];
   return REPO_NAMES[dir] ?? dir;
 }
+/** A session's place for people: "Development / 2". */
+const tabLabel = (a) => `${a.space_name} / ${a.tab_name || a.tab_index}`;
 /** The tab's title: "Review NeoBase · dev", the branch cut to keep the tab short. */
 const tabTitle = (repo, branch) => `Review ${repo} · ${branch.length > 18 ? branch.slice(0, 17) + "…" : branch}`;
 
@@ -242,7 +248,9 @@ export default class Review extends View {
       const name = (await git(["config", "user.name"], this.where).catch(() => "")).trim();
       this.me = name.split(/\s+/)[0] || "Reviewer";
     });
-    cx.timer.every(3000, (cx) => this.poll(cx));
+    this.targets = {};
+    readTextFile(TARGETS()).then((t) => { this.targets = JSON.parse(t); }).catch(() => {});
+    cx.timer.every(3000, (cx) => { this.sendWhenIdle(cx); this.poll(cx); });
     let ticks = 0;
     cx.timer.every(50, (cx) => {
       if (this.searchTyped && Date.now() - this.searchTyped > 150) { this.searchTyped = 0; this.find(this.searchInput.value(), cx); }
@@ -618,6 +626,90 @@ export default class Review extends View {
     this.act(["add", kind, sel.path, lines, "--commit", commit, text], cx, () => { done(); this.cancel(); });
   }
 
+  // -- Sending the comments to Claude --
+  // Only a Claude session working in this checkout can answer: /review-comments reads the comments
+  // of the branch checked out where it runs. One such session gets them at once; with several,
+  // a list to pick from (the last one picked first); with none, an offer to start one here.
+
+  /** The Claude sessions whose program runs in this checkout (not in a worktree inside it). */
+  async sessions() {
+    const root = this.where.cwd.replace(/\/+$/, ""), found = [];
+    for (const a of agents().filter((a) => a.app === "claude-code" || a.program?.key === "claude")) {
+      const r = await exec(`${home()}/.local/bin/hc`, ["get", a.address], { timeout: 5000 }).catch(() => null);
+      let cwd = null;
+      try { const d = JSON.parse(r?.stdout ?? ""); cwd = d.foreground?.cwd ?? d.cwd; } catch { continue; }
+      const inside = cwd === root || cwd?.startsWith(root + "/");
+      if (inside && !cwd.startsWith(root + "/.claude/worktrees/")) found.push(a);
+    }
+    const last = this.targets[this.targetKey()];
+    return found.sort((a, b) => (b.address === last) - (a.address === last));
+  }
+
+  targetKey() { return `${this.where.cwd}|${this.branch}`; }
+
+  /** The Send to Claude button. */
+  sendClicked(cx) {
+    if (this.waiting) { this.waiting = null; this.say("Not sent."); return this.now(cx); }
+    if (this.picker) { this.picker = null; return cx.notify(); }
+    if (this.blocked()) return this.say(this.blocked());
+    cx.spawn(async (cx) => {
+      const found = await this.sessions();
+      if (found.length === 1) this.deliver(found[0], cx);
+      else { this.picker = found; this.invalidate(); }
+    });
+  }
+
+  /** Sends /review-comments to the session, or waits until it's done with what it's doing. */
+  deliver(a, cx) {
+    this.picker = null;
+    this.targets[this.targetKey()] = a.address;
+    fs.writeFile(TARGETS(), JSON.stringify(this.targets, null, 1)).catch(() => {});
+    const now = agents().find((x) => x.address === a.address);
+    if (!now) return this.say("That Claude session has ended.");
+    if (BUSY.has(now.status)) { this.waiting = a.address; this.say(`Claude in ${tabLabel(now)} is busy: the comments go out once it's done.`); return; }
+    this.waiting = null;
+    this.note = `Sending the comments to Claude in ${tabLabel(now)}…`; this.invalidate();
+    cx.spawn(async () => {
+      // hc send pastes and presses Enter; it waits while someone is typing there.
+      const r = await exec(`${home()}/.local/bin/hc`, ["send", a.address, COMMAND], { timeout: 30000 }).catch((e) => ({ code: 1, stderr: String(e.message ?? e) }));
+      this.say(r.code === 0 ? `Sent to Claude in ${tabLabel(now)}: it replies here as it works through the comments.` : `Couldn't send: ${(r.stderr || r.stdout || "").trim()}`);
+    });
+  }
+
+  /** Every 3 s: a session that was busy gets the comments once it's idle. */
+  sendWhenIdle(cx) {
+    if (!this.waiting) return;
+    const a = agents().find((x) => x.address === this.waiting);
+    if (!a) { this.waiting = null; return this.say("That Claude session has ended: nothing sent."); }
+    if (!BUSY.has(a.status)) this.deliver(a, cx);
+  }
+
+  /** Starts Claude in this checkout, working through the comments from the start. */
+  startClaude() {
+    this.picker = null;
+    run("terminal.open", { argv: [`${home()}/.local/bin/claude-neocargo`, COMMAND], folder: this.where.cwd, place: "tab" });
+    this.say("Started Claude in a new tab: it works through the comments right away.");
+  }
+
+  sendPicker(t) {
+    const row = (id, on_click, ...children) => h_flex().id(id).min_h(40).px(10).py(4).gap(10).items_center().rounded(6).cursor_pointer()
+      .hover((st) => st.bg(t.hover)).on_click(on_click).children(children);
+    const list = this.picker ?? [], last = this.targets[this.targetKey()];
+    return v_flex().absolute().top(44).right(14).w(400).p(6).gap(2).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_lg()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(div().px(10).pt(4).pb(6).text_size(11).text_color(t.muted).child(list.length
+        ? `${plural(list.length, "Claude session")} in this checkout. Send the open comments to:`
+        : "No Claude session works in this checkout."))
+      .children(list.map((a) => row(`to-${a.address}`, (_e, cx) => this.deliver(a, cx),
+        div().w(8).h(8).flex_none().rounded(4).bg(t[a.status] ?? t.muted),
+        v_flex().flex_1().min_w(0)
+          .child(div().truncate().font_semibold().child(a.title || "Claude"))
+          .child(div().truncate().text_size(11).text_color(t.muted).child(`${tabLabel(a)} · ${a.status}${a.address === last ? " · last used" : ""}`)))))
+      .child(row("start", () => this.startClaude(),
+        div().flex_1().child(`Start a new Claude session in ${repoName(this.where.cwd)}`),
+        div().text_size(11).text_color(t.muted).child("new tab")));
+  }
+
   // -- Drawing --
 
   fileHeader(f, t, m, sticky) {
@@ -701,14 +793,15 @@ export default class Review extends View {
       .border_color(active ? t.accent : t.border).cursor_pointer().hover((st) => st.bg(t.hover)).on_click(on_click)
       .child(svg(`mods/review/${name}.svg`).size(16).text_color(t.foreground));
 
-    return v_flex().id("review").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+    return v_flex().id("review").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
-      .on_mouse_down("left", () => this.handle.focus())
+      .on_mouse_down("left", (_e, cx) => { this.handle.focus(); if (this.picker) { this.picker = null; cx.notify(); } })
       .on_key_down((e, cx) => {
         const mod = e.modifiers.control || e.modifiers.platform;
         if (e.key === "f" && mod) this.openSearch(cx);
         // Copies the text last selected in the diff, a file name or a comment.
         else if (e.key === "c" && mod && this.copied) cx.write_to_clipboard(this.copied);
+        else if (e.key === "escape" && this.picker) { this.picker = null; cx.notify(); }
         else if (e.key === "escape" && s.open) this.closeSearch(cx);
         else return;
         cx.stop_propagation();
@@ -727,7 +820,13 @@ export default class Review extends View {
           .child(icon("next-comment", "chevron-down", (_e, cx) => this.stepThread(1, cx)))))
         .child(icon("find", "search", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx)), s.open))
         .child(div().id("refresh").px(8).py(3).rounded(6).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer().hover((st) => st.bg(t.hover))
-          .on_click((_e, cx) => this.reload(cx)).child("Refresh")))
+          .on_click((_e, cx) => this.reload(cx)).child("Refresh"))
+        .when(open > 0 || Boolean(this.waiting), (e) => e.child(div().id("send").h(28).px(12).flex().items_center().gap(6).rounded(6).cursor_pointer().text_size(12).font_semibold()
+          .when(!this.waiting, (b) => b.bg(t.solid).text_color(t.solid_foreground))
+          .when(Boolean(this.waiting), (b) => b.border_1().border_color(t.working).text_color(t.working))
+          .on_click((_e, cx) => this.sendClicked(cx))
+          .child(this.waiting ? "Waiting for Claude · cancel" : `Send ${open} to Claude`))))
+      .when(this.picker !== null && this.picker !== undefined, (e) => e.child(this.sendPicker(t)))
       .when(s.open, (e) => e.child(h_flex().h(38).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
         .child(div().w(320).h(28).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())

@@ -33,7 +33,6 @@ return {
       },
       { "<leader>f", group = "find" },
       { "<leader>g", group = "git" },
-      { "<leader>x", group = "review" },
       { "<leader>y", group = "stow" },
     }
   end,

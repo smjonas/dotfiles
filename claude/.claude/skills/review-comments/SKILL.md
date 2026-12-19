@@ -1,11 +1,11 @@
 ---
 name: review-comments
-description: Work through the open review comments that were written in Neovim and saved to .review/comments.md.
+description: Work through the open review comments left in the review panel and saved to .review/comments.md.
 disable-model-invocation: true
 allowed-tools: Bash(python3 "${CLAUDE_SKILL_DIR}/comments.py" *)
 ---
 
-The human reviewed code in Neovim and left these comments on the branch checked out here (paths are relative to the repo top; `@ <commit>` means the line numbers refer to that commit, so find moved code by its content):
+The human reviewed the code in the review panel and left these comments on the branch checked out here (paths are relative to the repo top; `@ <commit>` means the line numbers refer to that commit, so find moved code by its content):
 
 !`python3 "${CLAUDE_SKILL_DIR}/comments.py" list`
 
