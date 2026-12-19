@@ -819,8 +819,6 @@ export default class Review extends View {
           .child(icon("prev-comment", "chevron-up", (_e, cx) => this.stepThread(-1, cx)))
           .child(icon("next-comment", "chevron-down", (_e, cx) => this.stepThread(1, cx)))))
         .child(icon("find", "search", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx)), s.open))
-        .child(div().id("refresh").px(8).py(3).rounded(6).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer().hover((st) => st.bg(t.hover))
-          .on_click((_e, cx) => this.reload(cx)).child("Refresh"))
         .when(open > 0 || Boolean(this.waiting), (e) => e.child(div().id("send").h(28).px(12).flex().items_center().gap(6).rounded(6).cursor_pointer().text_size(12).font_semibold()
           .when(!this.waiting, (b) => b.bg(t.solid).text_color(t.solid_foreground))
           .when(Boolean(this.waiting), (b) => b.border_1().border_color(t.working).text_color(t.working))
