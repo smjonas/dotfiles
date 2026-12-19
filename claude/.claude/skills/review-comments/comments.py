@@ -1,25 +1,36 @@
 #!/usr/bin/env python3
-"""Read and answer the review comments written in Neovim (claude_review.lua).
+"""Review comments on a branch, kept in .review/comments.md in the repo's main checkout.
 
-The comments live in .review/comments.md in the repo's main checkout. Each entry
-records the branch it is about and a status: open, resolved (change made) or
-answered (question answered).
+Each entry records the code it is about, the branch, and a status: open, resolved
+(change made) or answered (question answered). Run from inside the checkout: every
+command works on the branch checked out there. Paths are relative to the repo top.
 
-  comments.py list                          open entries for the branch checked out here
-  comments.py reply <id> <status> <text>    add a Claude reply and set the status
-
-Run from inside the checkout. Paths in entries are relative to the repo top.
+  comments.py list                                   open entries, as text (for the skill)
+  comments.py list --json                            every entry, any status, as JSON
+  comments.py add <change|question> <path> <lines> [--commit SHA] <text>
+                                                     new open entry; lines: 12 or 12-15
+  comments.py reply <id> <status> <text> [--by NAME] add a reply (default by Claude), set the status
+  comments.py status <id> <status>                   set the status only
 """
+import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 
 STATUSES = ("open", "resolved", "answered")
+KINDS = ("change", "question")
 HEADER = re.compile(
     r"^## #(?P<id>\d+) (?P<kind>change|question) · (?P<path>.+?):(?P<lines>\d+(?:-\d+)?)"
     r"(?: @ (?P<commit>[0-9a-f]+))? · (?P<branch>\S+) · (?P<status>\w+)\s*$"
 )
+REPLY = re.compile(r"^\*\*(?P<by>[^*]+):\*\* ?(?P<text>.*)$")
+FILE_HEADER = """# Review comments
+
+Written in the review panel, processed by Claude with /review-comments.
+Each entry is `open` until Claude sets it to `resolved` (change made) or `answered` (question)."""
+FENCES = {"kt": "kotlin", "ts": "typescript", "js": "javascript", "py": "python", "yml": "yaml", "sh": "bash", "md": "markdown"}
 
 
 class Failure(Exception):
@@ -34,18 +45,18 @@ def git(*args):
     res = subprocess.run(["git", *args], capture_output=True, text=True)
     if res.returncode != 0:
         fail(f"git {' '.join(args)} failed: {res.stderr.strip()}")
-    return res.stdout.strip()
+    return res.stdout
 
 
 def current_branch():
-    branch = git("branch", "--show-current")
+    branch = git("branch", "--show-current").strip()
     if not branch:
         fail("Detached HEAD: check out the branch whose comments to handle.")
     return branch
 
 
 def comments_file():
-    common_dir = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    common_dir = git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()
     return os.path.join(os.path.dirname(os.path.realpath(common_dir)), ".review", "comments.md")
 
 
@@ -75,21 +86,80 @@ def write_lines(path, lines):
     os.replace(tmp, path)
 
 
-def list_open():
-    branch, path = current_branch(), comments_file()
+def existing_lines():
+    path = comments_file()
     if not os.path.isfile(path):
-        print(f"No review comments yet ({path} doesn't exist).")
-        return
-    lines = read_lines(path)
+        fail(f"No comments file at {path}.")
+    # Other writers may change the file at any time: read right before writing
+    return path, read_lines(path)
+
+
+def own_entry(lines, entry_id, branch):
+    for m, start, end in entries(lines):
+        if m["id"] == entry_id:
+            if m["branch"] != branch:
+                fail(f"#{entry_id} is about branch {m['branch']}, not {branch}.")
+            return m, start, end
+    fail(f"No entry #{entry_id}.")
+
+
+def with_status(lines, m, start, status):
+    if status not in STATUSES:
+        fail(f"Status must be one of {', '.join(STATUSES)}, not {status!r}.")
+    lines[start] = lines[start][: m.start("status")] + status
+
+
+def parse_body(body):
+    """The quoted code, the comment and the replies of an entry's lines below its header."""
+    i = 0
+    while i < len(body) and not body[i].strip():
+        i += 1
+    code = []
+    if i < len(body) and body[i].startswith("```"):
+        i += 1
+        while i < len(body) and not body[i].startswith("```"):
+            code.append(body[i])
+            i += 1
+        i += 1
+    comment, replies = [], []
+    for line in body[i:]:
+        r = REPLY.match(line)
+        if r:
+            replies.append({"by": r["by"], "text": [r["text"]]})
+        else:
+            (replies[-1]["text"] if replies else comment).append(line)
+    for r in replies:
+        r["text"] = "\n".join(r["text"]).strip()
+    return "\n".join(code), "\n".join(comment).strip(), replies
+
+
+def cmd_list(as_json):
+    branch, path = current_branch(), comments_file()
+    lines = read_lines(path) if os.path.isfile(path) else []
     own, skipped = [], {}
     for m, start, end in entries(lines):
-        if m["status"] != "open":
-            continue
         if m["branch"] == branch:
             own.append((m, lines[start + 1:end]))
-        else:
+        elif m["status"] == "open":
             skipped[m["branch"]] = skipped.get(m["branch"], 0) + 1
 
+    if as_json:
+        result = []
+        for m, body in own:
+            code, comment, replies = parse_body(body)
+            first, _, last = m["lines"].partition("-")
+            result.append({
+                "id": int(m["id"]), "kind": m["kind"], "status": m["status"], "branch": m["branch"],
+                "path": m["path"], "first": int(first), "last": int(last or first), "commit": m["commit"],
+                "code": code, "comment": comment, "replies": replies,
+            })
+        print(json.dumps({"branch": branch, "file": path, "entries": result}, ensure_ascii=False, indent=1))
+        return
+
+    if not lines:
+        print(f"No review comments yet ({path} doesn't exist).")
+        return
+    own = [(m, body) for m, body in own if m["status"] == "open"]
     others = ", ".join(f"{n} on {b}" for b, n in sorted(skipped.items()))
     print(f"{len(own)} open review comment(s) on branch {branch}" + (f" (left out: {others})" if others else "") + ".")
     for m, body in own:
@@ -98,47 +168,122 @@ def list_open():
         print("\n".join(body).strip())
 
 
-def reply(entry_id, status, text):
-    if status not in STATUSES:
-        fail(f"Status must be one of {', '.join(STATUSES)}, not {status!r}.")
+def quoted_code(path, first, last, commit):
+    top = git("rev-parse", "--show-toplevel").strip()
+    if commit:
+        text = git("show", f"{commit}:{path}")
+    else:
+        try:
+            with open(os.path.join(top, path)) as f:
+                text = f.read()
+        except OSError as e:
+            fail(f"Cannot read {path}: {e.strerror}.")
+    lines = text.removesuffix("\n").split("\n")
+    if last > len(lines):
+        fail(f"{path} has only {len(lines)} lines, not {last}.")
+    return lines[first - 1:last]
+
+
+def cmd_add(kind, path, line_range, commit, text):
+    if kind not in KINDS:
+        fail(f"Kind must be one of {', '.join(KINDS)}, not {kind!r}.")
+    m = re.fullmatch(r"(\d+)(?:-(\d+))?", line_range)
+    first, last = (int(m[1]), int(m[2] or m[1])) if m else (0, 0)
+    if first < 1 or last < first:
+        fail(f"Lines must look like 12 or 12-15, not {line_range!r}.")
     text = text.strip()
     if not text:
+        fail("The comment is empty.")
+    branch, file = current_branch(), comments_file()
+    if commit:
+        try:
+            commit = git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}").strip()[:10]
+        except Failure:
+            fail(f"Unknown commit {commit!r}.")
+    code = quoted_code(path, first, last, commit)
+    ext = os.path.splitext(path)[1].lstrip(".")
+
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    ignore = os.path.join(os.path.dirname(file), ".gitignore")
+    if not os.path.isfile(ignore):
+        with open(ignore, "w") as f:
+            f.write("*\n")
+    lines = read_lines(file) if os.path.isfile(file) else FILE_HEADER.split("\n")
+    entry_id = max((int(m["id"]) for m, _, _ in entries(lines)), default=0) + 1
+    while lines and not lines[-1].strip():
+        lines.pop()
+    at = f" @ {commit}" if commit else ""
+    lines_text = str(first) if first == last else f"{first}-{last}"
+    lines += ["", f"## #{entry_id} {kind} · {path}:{lines_text}{at} · {branch} · open", "",
+              "```" + FENCES.get(ext, ext), *code, "```", "", *text.split("\n"), ""]
+    write_lines(file, lines)
+    print(json.dumps({"id": entry_id}))
+
+
+def cmd_reply(entry_id, status, text, by):
+    text, by = text.strip(), by.strip()
+    if not text:
         fail("The reply text is empty.")
-    branch, path = current_branch(), comments_file()
-    if not os.path.isfile(path):
-        fail(f"No comments file at {path}.")
-    # Neovim may append entries at any time: read right before writing
-    lines = read_lines(path)
-    for m, start, end in entries(lines):
-        if m["id"] != entry_id:
-            continue
-        if m["branch"] != branch:
-            fail(f"#{entry_id} is about branch {m['branch']}, not {branch}.")
-        while end > start + 1 and lines[end - 1].strip() == "":
-            end -= 1
-        header = lines[start][: m.start("status")] + status
-        new = lines[:start] + [header] + lines[start + 1:end] + ["", f"**Claude:** {text}"]
-        rest = lines[end:]
-        while rest and rest[0].strip() == "":
-            rest = rest[1:]
-        new += ([""] + rest) if rest else [""]
-        write_lines(path, new)
-        print(f"#{entry_id} is now {status}.")
-        return
-    fail(f"No entry #{entry_id} in {path}.")
+    if not by or "*" in by or "\n" in by:
+        fail(f"Invalid author name {by!r}.")
+    branch = current_branch()
+    path, lines = existing_lines()
+    m, start, end = own_entry(lines, entry_id, branch)
+    with_status(lines, m, start, status)
+    while end > start + 1 and lines[end - 1].strip() == "":
+        end -= 1
+    rest = lines[end:]
+    while rest and rest[0].strip() == "":
+        rest = rest[1:]
+    new = lines[:end] + ["", f"**{by}:** {text}"] + ([""] + rest if rest else [""])
+    write_lines(path, new)
+    print(f"#{entry_id} is now {status}.")
+
+
+def cmd_status(entry_id, status):
+    branch = current_branch()
+    path, lines = existing_lines()
+    m, start, _ = own_entry(lines, entry_id, branch)
+    with_status(lines, m, start, status)
+    write_lines(path, lines)
+    print(f"#{entry_id} is now {status}.")
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="comments.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("list")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("add")
+    s.add_argument("kind")
+    s.add_argument("path")
+    s.add_argument("lines")
+    s.add_argument("--commit")
+    s.add_argument("text")
+    s = sub.add_parser("reply")
+    s.add_argument("id")
+    s.add_argument("status")
+    s.add_argument("text")
+    s.add_argument("--by", default="Claude")
+    s = sub.add_parser("status")
+    s.add_argument("id")
+    s.add_argument("status")
+    return p
 
 
 def main():
-    args = sys.argv[1:]
+    args = parser().parse_args()
     try:
-        if args == ["list"]:
-            list_open()
-        elif len(args) == 4 and args[0] == "reply":
-            reply(args[1].lstrip("#"), args[2], args[3])
+        if args.command == "list":
+            cmd_list(args.json)
+        elif args.command == "add":
+            cmd_add(args.kind, args.path, args.lines, args.commit, args.text)
+        elif args.command == "reply":
+            cmd_reply(args.id.lstrip("#"), args.status, args.text, args.by)
         else:
-            fail(__doc__)
+            cmd_status(args.id.lstrip("#"), args.status)
     except Failure as e:
-        if args == ["list"]:
+        if args.command == "list" and not args.json:
             # The skill runs `list` when it loads, and a non-zero exit would abort it
             # before Claude sees why: report the problem as the output instead
             print(e)
