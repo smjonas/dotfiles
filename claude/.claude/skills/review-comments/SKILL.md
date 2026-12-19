@@ -5,7 +5,7 @@ disable-model-invocation: true
 allowed-tools: Bash(python3 "${CLAUDE_SKILL_DIR}/comments.py" *)
 ---
 
-The human reviewed the code in the review panel and left these comments on the branch checked out here (paths are relative to the repo top; `@ <commit>` means the line numbers refer to that commit, so find moved code by its content):
+The human reviewed the code in the review panel and left these comments on the branch checked out here (paths are relative to the repo top; `@ <commit>` means the line numbers refer to that commit, so find moved code by its content; a comment on a whole file or on the branch as a whole has no lines):
 
 !`python3 "${CLAUDE_SKILL_DIR}/comments.py" list`
 

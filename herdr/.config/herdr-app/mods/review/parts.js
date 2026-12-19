@@ -178,11 +178,11 @@ export class Thread extends Part {
     const o = this.owner, c = o?.threads.get(this.p.id);
     if (!c) return div();
     const t = theme(), m = o.m, color = commentColor(t, c.status);
-    const lines = c.first === c.last ? `line ${c.first}` : `lines ${c.first}–${c.last}`;
+    const lines = !c.path ? "the whole branch" : c.first === null ? "the whole file" : c.first === c.last ? `line ${c.first}` : `lines ${c.first}–${c.last}`;
     const current = o.currentThread === c.id;
     const small = Math.max(11, m.size - 2);
     const text = (id, md) => TextView.markdown(id, commentMd(md)).selectable(true).on_selection_change((sel) => { o.copied = sel?.text ?? null; });
-    return div().id("thread").w_full().min_w(o.width).flex_none().py(6).pl(m.gutters).pr(20).text_size(small)
+    return div().id("thread").w_full().min_w(o.width).flex_none().py(6).pl(c.path ? m.gutters : 14).pr(20).text_size(small)
       .on_size_change((s) => o.heights.set(this.p.key, s.height / zoom()))
       .child(v_flex().w(m.card).rounded(8).border_1().border_color(current ? t.accent : t.border).bg(t.popover).px(12).py(10).gap(4)
         .child(h_flex().h(24).flex_none().gap(8).items_center()
@@ -254,8 +254,9 @@ export class Composer extends Part {
   render() {
     const o = this.owner, s = o?.sel;
     if (!s) return div();
-    const t = theme(), m = o.m, lines = s.first === s.last ? `line ${s.first}` : `lines ${s.first}–${s.last}`;
-    return div().id("composer").w_full().min_w(o.width).flex_none().py(6).pl(m.gutters).pr(20).text_size(Math.max(11, m.size - 2))
+    const t = theme(), m = o.m;
+    const lines = s.general ? "the branch as a whole" : s.whole ? s.path.split("/").pop() : s.first === s.last ? `line ${s.first}` : `lines ${s.first}–${s.last}`;
+    return div().id("composer").w_full().min_w(o.width).flex_none().py(6).pl(s.general ? 14 : m.gutters).pr(20).text_size(Math.max(11, m.size - 2))
       .on_size_change((sz) => o.heights.set(this.p.key, sz.height / zoom()))
       .child(v_flex().w(m.card).rounded(8).border_1().border_color(t.accent).bg(t.popover).px(12).py(10).gap(6)
         .on_key_down((e, cx) => {

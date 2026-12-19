@@ -8,7 +8,8 @@ command works on the branch checked out there. Paths are relative to the repo to
   comments.py list                                   open entries, as text (for the skill)
   comments.py list --json                            every entry, any status, as JSON
   comments.py add <change|question> <path> <lines> [--commit SHA] <text>
-                                                     new open entry; lines: 12 or 12-15
+                                                     new open entry; lines: 12 or 12-15, or - for the
+                                                     whole file; path - for the branch as a whole
   comments.py reply <id> <status> <text> [--by NAME] add a reply (default by Claude), set the status
   comments.py status <id> <status>                   set the status only
   comments.py edit <id> [--kind K] <text>            replace an open entry's comment (not its replies)
@@ -24,9 +25,13 @@ import sys
 STATUSES = ("open", "resolved", "answered")
 KINDS = ("change", "question")
 HEADER = re.compile(
-    r"^## #(?P<id>\d+) (?P<kind>change|question) · (?P<path>.+?):(?P<lines>\d+(?:-\d+)?)"
+    r"^## #(?P<id>\d+) (?P<kind>change|question) · (?P<path>.+?)(?::(?P<lines>\d+(?:-\d+)?))?"
     r"(?: @ (?P<commit>[0-9a-f]+))? · (?P<branch>\S+) · (?P<status>\w+)\s*$"
 )
+# A comment on the branch as a whole has this instead of a path
+GENERAL = "(branch)"
+# The highest id ever given, so a deleted entry's id is never given again
+LAST_ID = re.compile(r"^<!-- last id: (\d+) -->$")
 REPLY = re.compile(r"^\*\*(?P<by>[^*]+):\*\* ?(?P<text>.*)$")
 FILE_HEADER = """# Review comments
 
@@ -149,10 +154,11 @@ def cmd_list(as_json):
         result = []
         for m, body in own:
             code, comment, replies = parse_body(body)
-            first, _, last = m["lines"].partition("-")
+            first, _, last = (m["lines"] or "").partition("-")
             result.append({
                 "id": int(m["id"]), "kind": m["kind"], "status": m["status"], "branch": m["branch"],
-                "path": m["path"], "first": int(first), "last": int(last or first), "commit": m["commit"],
+                "path": None if m["path"] == GENERAL else m["path"],
+                "first": int(first) if first else None, "last": int(last or first) if first else None, "commit": m["commit"],
                 "code": code, "comment": comment, "replies": replies,
             })
         print(json.dumps({"branch": branch, "file": path, "entries": result}, ensure_ascii=False, indent=1))
@@ -166,7 +172,8 @@ def cmd_list(as_json):
     print(f"{len(own)} open review comment(s) on branch {branch}" + (f" (left out: {others})" if others else "") + ".")
     for m, body in own:
         at = f" @ {m['commit']}" if m["commit"] else ""
-        print(f"\n===== #{m['id']} {m['kind']} · {m['path']}:{m['lines']}{at}")
+        where = "the branch as a whole" if m["path"] == GENERAL else f"{m['path']}:{m['lines']}" if m["lines"] else f"{m['path']} (the whole file)"
+        print(f"\n===== #{m['id']} {m['kind']} · {where}{at}")
         print("\n".join(body).strip())
 
 
@@ -189,10 +196,11 @@ def quoted_code(path, first, last, commit):
 def cmd_add(kind, path, line_range, commit, text):
     if kind not in KINDS:
         fail(f"Kind must be one of {', '.join(KINDS)}, not {kind!r}.")
+    general, whole = path == "-", line_range == "-"
     m = re.fullmatch(r"(\d+)(?:-(\d+))?", line_range)
     first, last = (int(m[1]), int(m[2] or m[1])) if m else (0, 0)
-    if first < 1 or last < first:
-        fail(f"Lines must look like 12 or 12-15, not {line_range!r}.")
+    if not (general or whole) and (first < 1 or last < first):
+        fail(f"Lines must look like 12 or 12-15 (or - for the whole file), not {line_range!r}.")
     text = text.strip()
     if not text:
         fail("The comment is empty.")
@@ -202,7 +210,9 @@ def cmd_add(kind, path, line_range, commit, text):
             commit = git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}").strip()[:10]
         except Failure:
             fail(f"Unknown commit {commit!r}.")
-    code = quoted_code(path, first, last, commit)
+    if general:
+        path, commit = GENERAL, None
+    code = None if general or whole else quoted_code(path, first, last, commit)
     ext = os.path.splitext(path)[1].lstrip(".")
 
     os.makedirs(os.path.dirname(file), exist_ok=True)
@@ -211,13 +221,19 @@ def cmd_add(kind, path, line_range, commit, text):
         with open(ignore, "w") as f:
             f.write("*\n")
     lines = read_lines(file) if os.path.isfile(file) else FILE_HEADER.split("\n")
-    entry_id = max((int(m["id"]) for m, _, _ in entries(lines)), default=0) + 1
+    marker = next((i for i, line in enumerate(lines) if LAST_ID.match(line)), None)
+    last_id = int(LAST_ID.match(lines[marker])[1]) if marker is not None else 0
+    entry_id = max([last_id, *(int(m["id"]) for m, _, _ in entries(lines))]) + 1
+    if marker is None:
+        lines.insert(1, f"<!-- last id: {entry_id} -->")
+    else:
+        lines[marker] = f"<!-- last id: {entry_id} -->"
     while lines and not lines[-1].strip():
         lines.pop()
     at = f" @ {commit}" if commit else ""
-    lines_text = str(first) if first == last else f"{first}-{last}"
-    lines += ["", f"## #{entry_id} {kind} · {path}:{lines_text}{at} · {branch} · open", "",
-              "```" + FENCES.get(ext, ext), *code, "```", "", *text.split("\n"), ""]
+    lines_text = "" if general or whole else ":" + (str(first) if first == last else f"{first}-{last}")
+    quote = [] if code is None else ["```" + FENCES.get(ext, ext), *code, "```", ""]
+    lines += ["", f"## #{entry_id} {kind} · {path}{lines_text}{at} · {branch} · open", "", *quote, *text.split("\n"), ""]
     write_lines(file, lines)
     print(json.dumps({"id": entry_id}))
 

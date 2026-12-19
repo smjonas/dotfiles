@@ -372,8 +372,12 @@ export default class Review extends View {
   async placeComments() {
     const placed = new Map(), threads = new Map(), { a, b } = this.view ?? {};
     for (const c of this.comments) {
+      // On the branch as a whole: at the top of the diff (placed under -1).
+      if (!c.path) { placed.set(-1, [...(placed.get(-1) ?? []), c.id]); threads.set(c.id, { ...c, note: null, row: -1, focus: -1 }); continue; }
       const file = this.files.find((f) => f.path === c.path);
       if (!file) continue;
+      // On the whole file: right under its name.
+      if (c.first === null) { placed.set(file.row, [...(placed.get(file.row) ?? []), c.id]); threads.set(c.id, { ...c, note: null, row: file.row, focus: file.row }); continue; }
       let side = null, line = null, note = null;
       if (c.commit && b?.startsWith(c.commit)) { side = "new"; line = c.last; }
       else if (c.commit && a?.startsWith(c.commit)) { side = "old"; line = c.last; }
@@ -406,18 +410,25 @@ export default class Review extends View {
 
   /** The parts in order: { key, kind, file, start, end, folded?, id? }. */
   partList() {
-    const list = [], composerAt = this.sel && !this.sel.dragging ? this.anchorRow(this.sel.path, this.sel.side, this.sel.last) : -1;
+    const s = this.sel, list = [];
+    const composerAt = !s || s.dragging ? -2 : s.general ? -1 : s.whole ? this.files.find((f) => f.path === s.path)?.row ?? -2 : this.anchorRow(s.path, s.side, s.last);
+    const threadsAt = (k, f) => (this.placed.get(k) ?? []).map((id) => ({ key: `t:${id}`, kind: "thread", file: f, id }));
+    // Comments on the branch as a whole come first, then the files.
+    list.push(...threadsAt(-1, null));
+    if (composerAt === -1) list.push({ key: "composer", kind: "composer", file: null });
     this.files.forEach((f, i) => {
       const end = this.files[i + 1]?.row ?? this.base.length;
       if (end - f.row > FOLD_ROWS && !this.unfolded.has(f.path)) {
         list.push({ key: `${this.diffSeq}:${f.row}:folded`, kind: "chunk", file: f, start: f.row, end: f.row + 1, folded: end - f.row - 1 });
+        list.push(...threadsAt(f.row, f));
+        if (composerAt === f.row) list.push({ key: "composer", kind: "composer", file: f });
         return;
       }
       // A cut LEAD rows above the jump target, so a jump can put that part at the top.
       const cut = this.focus > f.row && this.focus < end ? Math.max(f.row + 1, this.focus - LEAD) : -1;
       let start = f.row;
       for (let k = f.row; k < end; k++) {
-        const after = [...(this.placed.get(k) ?? []).map((id) => ({ key: `t:${id}`, kind: "thread", file: f, id }))];
+        const after = threadsAt(k, f);
         if (k === composerAt) after.push({ key: "composer", kind: "composer", file: f });
         if (k + 1 - start >= CHUNK || after.length || k === end - 1 || k + 1 === cut) {
           list.push({ key: `${this.diffSeq}:${start}-${k + 1}`, kind: "chunk", file: f, start, end: k + 1 });
@@ -441,7 +452,7 @@ export default class Review extends View {
       const existing = this.entities.get(part.key);
       if (!existing) {
         this.entities.set(part.key, cx.new(part.kind === "chunk" ? Chunk : part.kind === "thread" ? Thread : Composer, props));
-      } else if (redraw.all || part.kind === "composer" || redraw.files.has(part.file.path)
+      } else if (redraw.all || part.kind === "composer" || redraw.files.has(part.file?.path)
         || (part.kind === "thread" && (redraw.threads || redraw.ids.has(part.id))) || (part.kind === "chunk" && hitRows(part))) {
         existing.set_props({ ...props, v: ++this.seq });
       }
@@ -527,7 +538,9 @@ export default class Review extends View {
       : by > 0 ? list.find((x) => x.top > y + 2) ?? list[0] : [...list].reverse().find((x) => x.top < y - 2) ?? list[list.length - 1];
     this.invalidate({ ids: [this.currentThread, next.id] });
     this.currentThread = next.id;
-    this.lastJump = { id: next.id, index: this.jumpToRow(this.threads.get(next.id)?.focus, cx) };
+    const focus = this.threads.get(next.id)?.focus;
+    if (focus >= 0) this.lastJump = { id: next.id, index: this.jumpToRow(focus, cx) };
+    else { this.jumpTo(next.i, cx); this.now(cx); this.lastJump = { id: next.id, index: next.i }; }
   }
 
   openSearch(cx) {
@@ -610,6 +623,15 @@ export default class Review extends View {
     this.invalidate({ files: [this.sel.path] });
   }
 
+  /** Opens the comment box for the whole file `path`, or (null) the branch as a whole. */
+  commentOn(path) {
+    if (this.blocked()) return this.say(this.blocked());
+    const before = this.sel?.path;
+    this.sel = path ? { path, whole: true } : { general: true };
+    this.note = null;
+    this.invalidate({ files: [before, path] });
+  }
+
   cancel() {
     const path = this.sel?.path;
     this.sel = null;
@@ -644,9 +666,10 @@ export default class Review extends View {
   save(text, kind, cx, done) {
     const sel = this.sel;
     if (!sel) return;
-    const commit = sel.side === "new" ? this.view.b : this.view.a;
-    const lines = sel.first === sel.last ? String(sel.first) : `${sel.first}-${sel.last}`;
-    this.act(["add", kind, sel.path, lines, "--commit", commit, text], cx, () => { done(); this.cancel(); });
+    const commit = sel.side === "old" ? this.view.a : this.view.b;
+    const lines = sel.general || sel.whole ? "-" : sel.first === sel.last ? String(sel.first) : `${sel.first}-${sel.last}`;
+    const where = sel.general ? ["-", "-"] : [sel.path, lines, "--commit", commit];
+    this.act(["add", kind, ...where, text], cx, () => { done(); this.cancel(); });
   }
 
   // -- Sending the comments to Claude --
@@ -745,7 +768,15 @@ export default class Review extends View {
       .child(TextView.markdown(`path-${sticky ? "stuck" : f.row}`, `${plainMd(parts.length ? parts.join("/") + "/" : "")}**${plainMd(name)}**`).selectable(true)
         .on_selection_change((sel) => { this.copied = sel?.text ?? null; }))
       .child(div().text_color(t.ansi2).child(`+${f.add}`)).child(div().text_color(t.ansi1).child(`−${f.del}`))
-      .when(open > 0, (e) => e.child(badge(plural(open, "open comment"), t.ansi3)));
+      .when(open > 0, (e) => e.child(badge(plural(open, "open comment"), t.ansi3)))
+      .child(div().flex_1())
+      .child(this.smallIcon(`comment-${sticky ? "stuck" : f.row}`, "comment-plus", t, "Comment on the whole file", (_e, cx) => { cx.stop_propagation(); this.commentOn(f.path); }));
+  }
+
+  smallIcon(id, name, t, tip, on_click) {
+    return div().id(id).w(22).h(22).flex().flex_none().items_center().justify_center().rounded(5).cursor_pointer()
+      .hover((st) => st.bg(t.hover)).tooltip(tip).on_click(on_click)
+      .child(svg(`mods/review/${name}.svg`).size(14).text_color(t.muted));
   }
 
   /** One diff row's backdrop, drawn by a Chunk (no handlers: the chunk takes the presses). The
@@ -835,6 +866,7 @@ export default class Review extends View {
           .child(div().text_size(11).text_color(t.muted).child(plural(threadCount, "comment")))
           .child(icon("prev-comment", "chevron-up", (_e, cx) => this.stepThread(-1, cx)))
           .child(icon("next-comment", "chevron-down", (_e, cx) => this.stepThread(1, cx)))))
+        .child(icon("comment-branch", "comment-plus", (_e, cx) => { this.commentOn(null); this.now(cx); this.scroll.scroll_to_item(0); }).tooltip("Comment on the branch as a whole"))
         .child(icon("find", "search", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx)), s.open))
         .when(open > 0 || Boolean(this.waiting), (e) => e.child(div().id("send").h(28).px(12).flex().items_center().gap(6).rounded(6).cursor_pointer().text_size(12).font_semibold()
           .when(!this.waiting, (b) => b.bg(t.solid).text_color(t.solid_foreground))
