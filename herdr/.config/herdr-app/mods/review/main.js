@@ -1,9 +1,10 @@
 // Reviewing a branch's commits, like a merge request in GitLab. Two views of one mod:
-// - a dialog (opened from the palette, "Review changes"): pick which commits of the focused
-//   terminal's branch to review: the whole branch since dev, or from one of its commits on;
-// - a tab with props { folder, on, from, branch }: the commits from `from` (excluded) to the
-//   checkout's HEAD, their files and the diff, all changes together or one commit at a time.
-//   HEAD is read again every few seconds, so commits made during the review show up.
+// - a small dialog (the palette's or the tab menu's "Review changes"): finds the repo and branch
+//   of the focused terminal (or the right-clicked tab) and opens the review tab for it;
+// - a tab with props { folder, on, branch }: the branch's commits since dev (on dev itself, its
+//   latest commits), their files and the diff of the chosen commits: by default the whole branch
+//   (on dev: the unpushed commits, else the latest one); a click picks one commit, Shift+click a
+//   range. HEAD is read again every few seconds, so commits made during the review show up.
 //   Clicking a line number opens a comment box (shift-click extends the lines); comments show
 //   as threads under their lines, with replies, Resolve and Reopen (see comments.js).
 import { View, div, svg } from "gpui-kit";
@@ -32,7 +33,9 @@ const COMMAND = "/review-comments";
 const TARGETS = () => `${home()}/.config/herdr-app/data/review-targets.json`;
 const BUSY = new Set(["working", "blocked"]);
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+// On dev, its latest commits to choose from; on a branch, all its own (up to MAX_BRANCH).
 const MAX_COMMITS = 40;
+const MAX_BRANCH = 300;
 const MAX_ROWS = 40000;
 // A file with more diff lines than this starts folded, as in GitLab, so big diffs stay quick to draw.
 const FOLD_ROWS = 600;
@@ -49,11 +52,6 @@ async function git(args, { cwd, on }) {
   const r = await exec("git", [...READ, ...args], { cwd, on, timeout: 60000 });
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `git ${args[0]} failed`);
   return r.stdout;
-}
-
-/** The commit before `sha`, or the empty tree for a root commit. */
-async function parentOf(sha, where) {
-  return (await git(["rev-parse", "--verify", "--quiet", `${sha}^`], where).catch(() => EMPTY_TREE)).trim();
 }
 
 const short = (sha) => sha.slice(0, 10);
@@ -134,94 +132,38 @@ export default class Review extends View {
     else this.initTab(p, cx);
   }
 
-  // ---- The dialog: which commits to review ----
+  // ---- The dialog: finds the repo, opens its review tab, and closes ----
 
   initDialog(cx) {
-    this.choices = []; this.selected = 0; this.error = null; this.loading = true;
+    this.error = null;
     this.handle.focus();
     const where = location(props());
-    this.space = where.space;
-    if (checking()) { this.loading = false; return; }
-    if (!where.cwd) { this.error = "No folder: focus a terminal in the repo to review."; this.loading = false; return; }
+    if (checking()) return;
+    if (!where.cwd) { this.error = "No folder: focus a terminal in the repo to review."; return; }
     cx.spawn(async (cx) => {
       try {
         const root = (await git(["rev-parse", "--show-toplevel"], where)).trim(), at = { cwd: root, on: where.on };
         const branch = (await git(["branch", "--show-current"], at)).trim();
-        let base = null, mergeBase = null;
-        for (const b of BASES) {
-          mergeBase = (await git(["merge-base", "HEAD", b], at).catch(() => "")).trim();
-          if (mergeBase) { base = b; break; }
-        }
-        const log = await git(["log", `--max-count=${MAX_COMMITS}`, `--format=%H${SEP}%s${SEP}%an${SEP}%ar`, ...(mergeBase ? [`${mergeBase}..HEAD`] : ["HEAD"])], at);
-        let commits = log.split("\n").filter(Boolean).map((l) => { const [sha, subject, author, when] = l.split(SEP); return { sha, subject, author, when }; });
-        // On the base branch itself (or a branch with no own commits) offer its latest commits.
-        if (!commits.length) commits = (await git(["log", `--max-count=${MAX_COMMITS}`, `--format=%H${SEP}%s${SEP}%an${SEP}%ar`, "HEAD"], at))
-          .split("\n").filter(Boolean).map((l) => { const [sha, subject, author, when] = l.split(SEP); return { sha, subject, author, when }; });
-        const own = mergeBase && commits.length && commits[commits.length - 1].sha !== mergeBase && (await git(["rev-list", "--count", `${mergeBase}..HEAD`], at)).trim() !== "0";
-        this.repo = { root, on: where.on, branch, name: repoName(root) };
-        this.choices = [
-          ...(own ? [{ from: mergeBase, title: `Whole branch since ${base.replace("origin/", "")}`, detail: plural(commits.length, "commit") }] : []),
-          ...commits.map((c, i) => ({ fromCommit: c.sha, title: c.subject, detail: `${short(c.sha)} · ${c.author} · ${c.when}`, count: i + 1 })),
-        ];
-      } catch (e) {
-        this.error = String(e.message ?? e);
-      } finally {
-        this.loading = false;
-        cx.notify();
-      }
-    });
-  }
-
-  choose(i, cx) {
-    const c = this.choices[i], repo = this.repo;
-    if (!c || this.opening) return;
-    this.opening = true;
-    cx.spawn(async (cx) => {
-      try {
-        const from = c.from ?? await parentOf(c.fromCommit, { cwd: repo.root, on: repo.on });
+        const head = branch || short((await git(["rev-parse", "HEAD"], at)).trim());
         closeOverlay(props().overlay);
         run("tab.new", {
-          name: tabTitle(repo.name, repo.branch || short(from)),
-          ...(this.space ? { space: this.space } : {}),
+          name: tabTitle(repoName(root), head),
+          ...(where.space ? { space: where.space } : {}),
           mod: MOD,
-          props: { folder: repo.root, on: repo.on, from, branch: repo.branch },
+          props: { folder: root, on: where.on, branch },
         });
       } catch (e) {
-        this.error = String(e.message ?? e); this.opening = false; cx.notify();
+        this.error = String(e.message ?? e); cx.notify();
       }
     });
   }
 
   renderDialog(t) {
-    const close = () => closeOverlay(props().overlay);
-    const move = (by, cx) => { this.selected = Math.max(0, Math.min(this.choices.length - 1, this.selected + by)); this.list?.scroll_to_item(this.selected); cx.notify(); };
-    const repo = this.repo;
     return v_flex().id("review-dialog").track_focus(this.handle)
-      .on_key_down((e, cx) => {
-        if (e.key === "escape") close();
-        else if (e.key === "down" || e.key === "j") move(1, cx);
-        else if (e.key === "up" || e.key === "k") move(-1, cx);
-        else if (e.key === "enter") this.choose(this.selected, cx);
-        else return;
-        cx.stop_propagation();
-      })
-      .size_full().min_h(0).p(18).gap(4).bg(t.popover).text_color(t.foreground).text_size(12.5)
-      .child(h_flex().items_center()
-        .child(div().flex_1().text_size(15).font_semibold().child("Review changes"))
-        .child(div().text_size(11).text_color(t.dim).child("↑↓ · Enter · Esc")))
-      .child(div().pb(8).truncate().text_color(t.muted)
-        .child(repo ? `${repo.name} · ${repo.branch || "detached HEAD"}` : this.loading ? "Reading the repo…" : ""))
-      .when(Boolean(this.error), (e) => e.child(div().text_color(t.ansi1).child(this.error)))
-      .when(Boolean(repo) && !this.choices.length && !this.error, (e) => e.child(div().text_color(t.dim).child("No commits to review.")))
-      .when(this.choices.length > 0, (e) => e.child(div().pb(2).text_size(11).text_color(t.dim).child("Review from this commit on, up to the latest:")))
-      .child(div().id("review-choices").flex_1().min_h(0).overflow_y_scrollbar().children(this.choices.map((c, i) =>
-        h_flex().id(`choice-${i}`).h(44).flex_none().px(10).gap(10).items_center().rounded(7).cursor_pointer()
-          .when(i === this.selected, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { this.selected = i; this.choose(i, cx); })
-          .child(v_flex().flex_1().min_w(0)
-            .child(div().truncate().when(Boolean(c.from), (e) => e.font_semibold()).child(c.title))
-            .child(div().truncate().text_size(11).text_color(t.dim).child(c.detail)))
-          .when(Boolean(c.count), (e) => e.child(div().flex_none().text_size(11).text_color(t.muted).child(plural(c.count, "commit")))))));
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); } })
+      .size_full().p(18).gap(6).justify_center().bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .child(div().text_size(15).font_semibold().child("Review changes"))
+      .child(div().text_color(this.error ? t.ansi1 : t.muted).child(this.error ?? "Opening the review…"));
   }
 
   // ---- The tab: commits, files, the diff and its comment threads ----
@@ -231,8 +173,10 @@ export default class Review extends View {
 
   initTab(p, cx) {
     this.where = { cwd: p?.folder, on: p?.on ?? null };
-    this.from = p?.from; this.branch = p?.branch;
-    this.commits = []; this.shown = null; this.files = []; this.base = []; this.longest = 0; this.gutterChars = 3;
+    this.branch = p?.branch;
+    // The commits to choose from (newest first), and the chosen ones: from `oldest` up to `newest`
+    // (null: the latest, so new commits join the review). `anchor`: where a Shift+click extends from.
+    this.commits = []; this.scope = null; this.pick = null; this.anchor = null; this.files = []; this.base = []; this.longest = 0; this.gutterChars = 3;
     this.comments = []; this.placed = new Map(); this.threads = new Map(); this.diffWidth = 900; this.unfolded = new Set();
     this.parts = []; this.partByKey = new Map(); this.entities = new Map(); this.heights = new Map(); this.seq = 0; this.diffSeq = 0;
     this.sel = null; this.busy = false; this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
@@ -242,7 +186,7 @@ export default class Review extends View {
     this.searchInput = InputState.new({ placeholder: "Find in the diff" });
     this.searchInput.on("change", () => { this.searchTyped = Date.now(); });
     this.searchInput.on("submit", (_e, cx) => this.step(1, cx));
-    if (checking() || !this.where.cwd || !this.from) return;
+    if (checking() || !this.where.cwd) return;
     this.reload(cx);
     cx.spawn(async () => {
       const name = (await git(["config", "user.name"], this.where).catch(() => "")).trim();
@@ -304,12 +248,7 @@ export default class Review extends View {
       try {
         this.head = (await git(["rev-parse", "HEAD"], this.where)).trim();
         this.current = (await git(["branch", "--show-current"], this.where)).trim();
-        const log = await git(["log", `--format=%H${SEP}%P${SEP}%s${SEP}%an${SEP}%ar`, `${this.from}..${this.head}`], this.where);
-        this.commits = log.split("\n").filter(Boolean).map((l) => {
-          const [sha, parents, subject, author, when] = l.split(SEP);
-          return { sha, parent: parents.split(" ")[0] || EMPTY_TREE, subject, author, when };
-        });
-        if (this.shown && !this.commits.some((c) => c.sha === this.shown)) this.shown = null;
+        await this.loadCommits();
         await this.loadDiff();
         await this.loadComments();
         this.error = null;
@@ -322,9 +261,72 @@ export default class Review extends View {
     if (cx) cx.spawn(run); else return run();
   }
 
+  /** The commits to choose from: the branch's own since dev, or on dev itself its latest. Keeps
+   *  the chosen range while its commits are still there, else chooses the default one. */
+  async loadCommits() {
+    const format = ["--first-parent", `--format=%H${SEP}%P${SEP}%s${SEP}%an${SEP}%ar`];
+    let scope = null;
+    for (const b of BASES) {
+      const since = (await git(["merge-base", "HEAD", b], this.where).catch(() => "")).trim();
+      if (!since) continue;
+      // On dev itself, or a branch with no commits of its own: dev's latest commits instead.
+      const base = b.replace("origin/", "");
+      if (since !== this.head && this.current !== base) scope = { base, since };
+      break;
+    }
+    const log = await git(["log", ...format, ...(scope ? [`--max-count=${MAX_BRANCH}`, `${scope.since}..${this.head}`] : [`--max-count=${MAX_COMMITS}`, this.head])], this.where);
+    this.commits = log.split("\n").filter(Boolean).map((l) => {
+      const [sha, parents, subject, author, when] = l.split(SEP);
+      return { sha, parent: parents.split(" ")[0] || EMPTY_TREE, subject, author, when };
+    });
+    this.scope = scope;
+    const has = (sha) => this.commits.some((c) => c.sha === sha);
+    if (this.pick && has(this.pick.oldest) && (!this.pick.newest || has(this.pick.newest))) return;
+    this.pick = await this.defaultPick();
+    this.anchor = null;
+  }
+
+  /** The whole branch; on dev, the commits not pushed yet, else the latest one. */
+  async defaultPick() {
+    const last = this.commits.length - 1;
+    if (last < 0) return null;
+    if (this.scope) return { newest: null, oldest: this.commits[last].sha };
+    const ahead = +(await git(["rev-list", "--first-parent", "--count", "@{upstream}..HEAD"], this.where).catch(() => "0")).trim() || 0;
+    return { newest: null, oldest: this.commits[Math.min(Math.max(ahead, 1), this.commits.length) - 1].sha };
+  }
+
+  /** The chosen commits' indexes in this.commits: [newest, oldest], or null. */
+  pickedRange() {
+    if (!this.pick) return null;
+    const lo = this.pick.newest ? this.commits.findIndex((c) => c.sha === this.pick.newest) : 0;
+    const hi = this.commits.findIndex((c) => c.sha === this.pick.oldest);
+    return lo < 0 || hi < 0 ? null : [Math.min(lo, hi), Math.max(lo, hi)];
+  }
+
+  /** A click on commit i picks it alone; with Shift, the range from the last clicked one to it. */
+  pickCommit(i, shift, cx) {
+    const range = this.pickedRange();
+    const from = shift ? this.commits.findIndex((c) => c.sha === this.anchor) : -1;
+    const j = from >= 0 ? from : shift && range ? (i < range[0] ? range[1] : range[0]) : i;
+    const lo = Math.min(i, j), hi = Math.max(i, j);
+    if (!shift) this.anchor = this.commits[i].sha;
+    this.setPick({ newest: lo === 0 ? null : this.commits[lo].sha, oldest: this.commits[hi].sha }, cx);
+  }
+
+  setPick(pick, cx) {
+    if (pick && this.pick && pick.newest === this.pick.newest && pick.oldest === this.pick.oldest) return;
+    this.pick = pick; this.loading = true;
+    cx.spawn(async () => {
+      try { await this.loadDiff(); await this.placeComments(); this.error = null; }
+      catch (e) { this.error = String(e.message ?? e); }
+      finally { this.loading = false; this.invalidate(); }
+    });
+    cx.notify();
+  }
+
   async loadDiff() {
-    const c = this.commits.find((c) => c.sha === this.shown);
-    const [a, b] = c ? [c.parent, c.sha] : [this.from, this.head];
+    const range = this.pickedRange();
+    const [a, b] = range ? [this.commits[range[1]].parent, this.commits[range[0]].sha] : [this.head, this.head];
     const text = await git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", a, b], this.where);
     const { rows, files } = diffRows(text);
     this.view = { a, b };
@@ -768,20 +770,9 @@ export default class Review extends View {
       .when(selected, (e) => e.bg(t.accent + "33")).hover((s) => s.bg(selected ? t.accent + "40" : t.hover)).on_click(on_click).children(children);
   }
 
-  show(sha, cx) {
-    if (this.shown === sha) return;
-    this.shown = sha; this.loading = true;
-    cx.spawn(async () => {
-      try { await this.loadDiff(); await this.placeComments(); this.error = null; }
-      catch (e) { this.error = String(e.message ?? e); }
-      finally { this.loading = false; this.invalidate(); }
-    });
-    cx.notify();
-  }
-
   renderTab(t) {
     const size = settings().font_size ?? 13;
-    if (!this.where.cwd || !this.from) return div().size_full().p(16).bg(t.background).text_color(t.dim).child("Open a review from the palette: Review changes.");
+    if (!this.where.cwd) return div().size_full().p(16).bg(t.background).text_color(t.dim).child("Open a review from the palette: Review changes.");
     const m = this.metrics(size), width = Math.max(300, this.longest * m.char + m.gutters + 30, m.gutters + m.card + 30);
     if (JSON.stringify(m) !== JSON.stringify(this.m) || width !== this.width) { this.m = m; this.width = width; this.invalidate({ all: true }); }
     const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
@@ -790,10 +781,13 @@ export default class Review extends View {
     const threadCount = this.parts.filter((p) => p.kind === "thread").length;
     this.stuck = this.parts.length ? this.topFile() : null;
 
+    const range = this.pickedRange(), picked = range ? range[1] - range[0] + 1 : 0;
+    const all = Boolean(this.scope) && picked === this.commits.length;
     const commits = v_flex().gap(1)
-      .child(this.sideRow("all", this.shown === null, t, (_e, cx) => this.show(null, cx),
-        div().flex_1().font_semibold().child("All changes"), div().text_size(11).text_color(t.muted).child(plural(this.commits.length, "commit"))))
-      .children(this.commits.map((c) => this.sideRow(`c-${c.sha}`, this.shown === c.sha, t, (_e, cx) => this.show(c.sha, cx),
+      .when(Boolean(this.scope), (e) => e.child(this.sideRow("all", all, t, (_e, cx) => { this.anchor = null; this.setPick({ newest: null, oldest: this.commits[this.commits.length - 1].sha }, cx); },
+        div().flex_1().font_semibold().child(`All changes since ${this.scope.base}`), div().text_size(11).text_color(t.muted).child(plural(this.commits.length, "commit")))))
+      .child(div().px(8).pb(4).text_size(11).text_color(t.dim).child("Click a commit · Shift+click for a range"))
+      .children(this.commits.map((c, i) => this.sideRow(`c-${c.sha}`, Boolean(range) && i >= range[0] && i <= range[1], t, (e, cx) => this.pickCommit(i, e.modifiers?.shift, cx),
         v_flex().flex_1().min_w(0)
           .child(div().truncate().child(c.subject))
           .child(h_flex().gap(6).text_size(11).child(div().flex_none().text_color(t.accent).child(short(c.sha)))
@@ -831,7 +825,8 @@ export default class Review extends View {
       .child(h_flex().h(40).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child(repoName(this.where.cwd)))
         .child(div().px(7).py(1).rounded(5).bg(t.accent + "33").text_color(t.accent).font_semibold().child(this.branch || "detached HEAD"))
-        .child(div().text_color(t.muted).child(`${plural(this.commits.length, "commit")} since ${short(this.from)}`))
+        .child(div().text_color(t.muted).child(all ? `${plural(picked, "commit")} since ${this.scope.base}`
+          : picked === 1 ? `commit ${short(this.commits[range[0]].sha)}` : picked ? `${picked} of ${plural(this.commits.length, "commit")}` : "no commits"))
         .child(div().text_color(t.ansi2).font_semibold().child(`+${add}`)).child(div().text_color(t.ansi1).font_semibold().child(`−${del}`))
         .when(open > 0, (e) => e.child(badge(plural(open, "open comment"), t.ansi3)))
         .child(div().flex_1())
@@ -867,7 +862,7 @@ export default class Review extends View {
         .child(div().w(320).flex_none().h_full().relative().border_r(1).border_color(t.border).bg(t.surface)
           .child(v_flex().id("review-side").absolute().inset_0().overflow_y_scroll().p(6)
             .child(heading("Commits")).child(commits)
-            .child(heading(this.shown ? "Files in this commit" : "Files")).child(files))
+            .child(heading(picked === 1 ? "Files in this commit" : "Files")).child(files))
           .child(Scrollbar.vertical("review-side").absolute().inset_0()))
         .child(div().id("review-diff-area").flex_1().min_w(0).h_full().relative().text_size(size)
           .on_size_change((sz, cx) => {
