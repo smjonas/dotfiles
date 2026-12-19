@@ -65,12 +65,19 @@ const rowHeight = (size) => Math.ceil(size * 1.8), charWidth = (size) => size * 
 // Text draws a tab as nothing: pad each to the next 4-column stop.
 const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
 
-/** One row per line of a `git diff`, files as header rows: { kind: "file" | "@" | "+" | "-" | " " | "", ... }. */
+// Lines a click on an expand arrow shows, as in GitLab.
+const EXPAND = 20;
+
+/** One row per line of a `git diff`, files as header rows: { kind: "file" | "@" | "+" | "-" | " " | "" | "more", ... }.
+ *  A hunk row (@) knows where its hunk starts; a changed file ends with a "more" row, to show the
+ *  lines after its last hunk. */
 function diffRows(text) {
   const rows = [], files = [];
   let file = null, old = 0, next = 0;
+  const end = () => { if (file?.status === "M" && file.hunks) rows.push({ kind: "more", file }); };
   for (const line of text.split("\n")) {
     if (line.startsWith("diff --git ")) {
+      end();
       file = { path: line.replace(/^diff --git a\/.* b\//, ""), status: "M", add: 0, del: 0, row: rows.length };
       files.push(file);
       rows.push({ kind: "file", file });
@@ -78,7 +85,11 @@ function diffRows(text) {
     }
     if (!file) continue;
     const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
-    if (hunk) { old = +hunk[1]; next = +hunk[2]; rows.push({ kind: "@", text: line }); continue; }
+    if (hunk) {
+      old = +hunk[1]; next = +hunk[2]; file.hunks = (file.hunks ?? 0) + 1;
+      rows.push({ kind: "@", text: line, file, old, new: next });
+      continue;
+    }
     if (old || next) {
       const kind = line[0], text = untab(line.slice(1)) || " ";
       if (kind === "+") { file.add++; rows.push({ kind, file, new: next++, text }); continue; }
@@ -92,6 +103,7 @@ function diffRows(text) {
     else if (line.startsWith("Binary files")) rows.push({ kind: "", text: "Binary file changed" });
     else if (line.startsWith("+++ ") || line.startsWith("--- ")) { old = next = 0; }
   }
+  end();
   return { rows, files };
 }
 
@@ -351,7 +363,7 @@ export default class Review extends View {
     let longest = 0, number = 0;
     for (const r of this.base) {
       if (r.text && r.kind !== "@" && r.text.length > longest) longest = Math.min(r.text.length, 400);
-      number = Math.max(number, r.old ?? 0, r.new ?? 0);
+      if (r.kind !== "@") number = Math.max(number, r.old ?? 0, r.new ?? 0);
     }
     this.longest = longest;
     this.gutterChars = Math.max(3, String(number).length);
@@ -421,6 +433,7 @@ export default class Review extends View {
     if (!file) return -1;
     for (let i = file.row + 1; i < this.base.length && this.base[i].kind !== "file"; i++) {
       const r = this.base[i];
+      if (!"+- ".includes(r.kind || "x")) continue;
       if (side === "new" ? r.new === line && r.kind !== "-" : r.old === line && r.kind !== "+") return i;
     }
     return -1;
@@ -579,6 +592,49 @@ export default class Review extends View {
     this.jumpTo(index, cx);
     cx.notify();
     return index;
+  }
+
+  /** Shows up to EXPAND hidden lines: above hunk row `row`, or after the file's last hunk (its "more" row). */
+  async expand(row) {
+    const r = this.base[row], f = r?.file;
+    if (!f || (r.kind !== "@" && r.kind !== "more") || this.expanding) return;
+    this.expanding = true;
+    try {
+      const key = f.path;
+      if (!this.fileTexts.has(key)) this.fileTexts.set(key, await git(["show", `${this.view.b}:${key}`], this.where).catch(() => ""));
+      const lines = this.fileTexts.get(key).replace(/\n$/, "").split("\n");
+      // The last line number shown before this row, on each side.
+      let prevNew = 0, prevOld = 0;
+      for (let k = f.row + 1; k < row; k++) {
+        const x = this.base[k];
+        if (x.kind === " " || x.kind === "+") prevNew = x.new;
+        if (x.kind === " " || x.kind === "-") prevOld = x.old;
+      }
+      const make = (from, to, delta) => lines.slice(from - 1, to).map((text, i) => ({ kind: " ", file: f, old: from + i + delta, new: from + i, text: untab(text) || " " }));
+      let rows, replace;
+      if (r.kind === "@") {
+        const first = Math.max(prevNew + 1, r.new - EXPAND);
+        rows = make(first, r.new - 1, r.old - r.new);
+        replace = first <= prevNew + 1;  // the gap is closed: the hunk row goes
+        if (!replace) { const delta = r.old - r.new; r.new = first; r.old = first + delta; }
+      } else {
+        rows = make(prevNew + 1, Math.min(lines.length, prevNew + EXPAND), prevOld - prevNew);
+        replace = prevNew + EXPAND >= lines.length;  // nothing more below
+      }
+      if (r.kind === "@" && !replace) this.base.splice(row + 1, 0, ...rows);
+      else if (r.kind === "@") this.base.splice(row, 1, ...rows);
+      else this.base.splice(row, replace ? 1 : 0, ...rows);
+      for (const file of this.files) file.row = this.base.findIndex((x) => x.kind === "file" && x.file === file);
+      for (const x of rows) if (x.text.length > this.longest) this.longest = Math.min(x.text.length, 400);
+      this.focus = null; this.diffSeq++;
+      if (this.search.query) this.find(this.search.query);
+      await this.placeComments();
+      this.invalidate({ all: true });
+    } catch (e) {
+      this.say(String(e.message ?? e));
+    } finally {
+      this.expanding = false;
+    }
   }
 
   unfold(path) { this.unfolded.add(path); this.invalidate({ files: [path] }); }
@@ -860,7 +916,14 @@ export default class Review extends View {
    *  code itself is in the chunk's selectable text, laid over the rows. */
   lineRow(r, k, t, m) {
     if (r.kind === "file") return this.fileHeader(r.file, t, m, false);
-    if (r.kind === "@") return div().w_full().h(m.row).flex_none().px(10).truncate().bg(t.ansi4 + "1f").text_color(t.ansi4).child(r.text);
+    if (r.kind === "@" || r.kind === "more") {
+      // The hidden lines above a hunk, or after the last one: an arrow in the numbers shows more.
+      const up = r.kind === "@";
+      return h_flex().w_full().h(m.row).flex_none().items_center().bg(t.ansi4 + "1f").text_color(t.ansi4)
+        .child(h_flex().w(m.gutters).h_full().flex_none().items_center().justify_center().bg(t.ansi4 + "26").cursor_pointer()
+          .child(svg(`mods/review/expand-${up ? "up" : "down"}.svg`).size(14).text_color(t.muted)))
+        .child(div().px(10).truncate().child(up ? r.text : ""));
+    }
     // Added and removed lines as in GitLab: a tinted line, a stronger tint behind the numbers.
     const tint = r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : null;
     const s = this.sel, side = r.kind === "-" ? "old" : "new", line = side === "old" ? r.old : r.new;

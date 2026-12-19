@@ -101,7 +101,7 @@ export class Chunk extends Part {
       const r = o.base[k];
       rows.push(o.lineRow(r, k, t, m));
       if (k < from) continue;
-      const { md, at } = mdLine(r.kind === "@" || r.kind === "file" ? "" : (r.text ?? "").slice(0, 400));
+      const { md, at } = mdLine(r.kind === "@" || r.kind === "file" || r.kind === "more" ? "" : (r.text ?? "").slice(0, 400));
       for (const i of s.byRow?.get(k) ?? []) {
         const x = s.matches[i].at, end = Math.min(x + s.length, at.length - 1);
         if (x < at.length - 1) marks.push([offset + at[x], offset + at[end], i === s.at]);
@@ -118,7 +118,8 @@ export class Chunk extends Part {
       .on_mouse_down("left", (e) => {
         const x = (e.local_position?.x ?? Infinity) / zoom(), y = (e.local_position?.y ?? -1) / zoom();
         if (x > m.gutters || y < 0) return;
-        const k = part.start + Math.floor(y / m.row);
+        const k = part.start + Math.floor(y / m.row), kind = o.base[k]?.kind;
+        if (kind === "@" || kind === "more") return o.expand(k);
         if (k < part.end) o.dragStart(k, e.modifiers.shift);
       })
       .on_mouse_move((e) => {
