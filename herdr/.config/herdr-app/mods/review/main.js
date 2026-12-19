@@ -11,7 +11,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar, TextView } from "gpui-base";
 import { agents, checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, settings, spaces, theme, window } from "herdr";
 import { cli, findCode, listComments } from "./comments.js";
-import { Chunk, Composer, OWNERS, Thread, badge, fileColor, mono, plainMd, plural } from "./parts.js";
+import { Chunk, Composer, OWNERS, TYPING, Thread, trackTyping, badge, fileColor, mono, plainMd, plural } from "./parts.js";
 
 const MOD = "review";
 // Errors and slow redraws (over 30 ms) go to data/review.log, to find out what went wrong.
@@ -59,6 +59,21 @@ async function git(args, { cwd, on }) {
 }
 
 const short = (sha) => sha.slice(0, 10);
+
+/** Where line `line` of a file is after the changes of a `git diff -U0` of it: shifted by the lines
+ *  added and removed above it; a changed line goes to the start of what replaced it. */
+function movedLine(diff, line) {
+  let shift = 0;
+  for (const h of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const oldCount = h[2] === undefined ? 1 : +h[2], newCount = h[4] === undefined ? 1 : +h[4];
+    // A count of 0 names the line before the change.
+    const oldStart = oldCount ? +h[1] : +h[1] + 1, newStart = newCount ? +h[3] : +h[3] + 1;
+    if (line < oldStart) break;
+    if (line < oldStart + oldCount) return Math.max(1, newStart);
+    shift = newStart + newCount - (oldStart + oldCount);
+  }
+  return Math.max(1, line + shift);
+}
 
 // The diff was laid out like the Changes panel's: rows 1.8 × the font size, characters 0.64 ×.
 const rowHeight = (size) => Math.ceil(size * 1.8), charWidth = (size) => size * 0.64;
@@ -202,6 +217,7 @@ export default class Review extends View {
     this.searchInput = InputState.new({ placeholder: "Find in the diff" });
     this.searchInput.on("change", () => { this.searchTyped = Date.now(); });
     this.searchInput.on("submit", (_e, cx) => this.step(1, cx));
+    trackTyping(this.searchInput);
     if (checking() || !this.where.cwd) return;
     this.reload(cx);
     cx.spawn(async () => {
@@ -663,35 +679,41 @@ export default class Review extends View {
     cx.notify();
   }
 
-  /** Opens Neovim in a new tab at the selected lines, else the current comment's, else the top of the view. */
-  openInEditor(path, line) {
+  /** Opens the file in Neovim, in a new tab, at the line under the pointer (else the line at the
+   *  top of the view). Neovim opens the file as it is in the checkout now, so the line moves
+   *  with the changes made since the commit shown (git diff <commit> against the working tree). */
+  openInEditor(path, line, commit) {
     if (!path) {
-      const s = this.sel, c = this.threads.get(this.currentThread);
-      if (s?.path) [path, line] = [s.path, s.first ?? 1];
-      else if (c?.path) [path, line] = [c.path, c.first ?? 1];
-      else {
-        const y = this.scroll.offset().y;
-        let top = 0;
-        for (const p of this.parts) {
-          const h = this.partHeight(p);
-          if (p.kind === "chunk" && top + h > y) {
-            path = p.file.path;
-            for (let k = p.start + Math.max(0, Math.floor((y - top) / this.m.row)); k < this.base.length && this.base[k].file === p.file; k++)
-              if (this.base[k].kind === " " || this.base[k].kind === "+") { line = this.base[k].new; break; }
-            break;
-          }
-          top += h;
-        }
-      }
+      let row = this.hover ?? this.rowAtTop();
+      // A file name, hunk or "more" row: the first line after it.
+      while (row !== null && row < this.base.length && !"+- ".includes(this.base[row].kind || "x")) row++;
+      const r = row === null ? null : this.base[row];
+      if (!r?.file) return;
+      path = r.file.path;
+      [line, commit] = r.kind === "-" ? [r.old, this.view.a] : [r.new, this.view.b];
     }
-    if (!path) return;
-    run("terminal.open", { argv: ["nvim", `+${line ?? 1}`, path], folder: this.where.cwd, place: "tab" });
+    (async () => {
+      const diff = await git(["diff", "-U0", "--no-ext-diff", "--no-color", commit, "--", path], this.where).catch(() => "");
+      run("terminal.open", { argv: ["nvim", `+${movedLine(diff, line)}`, path], folder: this.where.cwd, place: "tab" });
+    })();
+  }
+
+  /** The diff row at the top of the view. */
+  rowAtTop() {
+    const y = this.scroll.offset().y;
+    let top = 0;
+    for (const p of this.parts) {
+      const h = this.partHeight(p);
+      if (p.kind === "chunk" && top + h > y) return Math.min(p.end - 1, p.start + Math.max(0, Math.floor((y - top) / this.m.row)));
+      top += h;
+    }
+    return null;
   }
 
   /** The keyboard shortcuts, under the header (the keyboard icon or ?). */
   keysPanel(t) {
     const KEYS = [["n / p", "Next / previous comment"], ["u", "Next comment with new replies"], ["] / [", "Next / previous file"],
-      ["r", "Reply to the current comment"], ["e", "Edit the current comment"], ["o", "Open in Neovim (selected lines, current comment, else the top line)"],
+      ["r", "Reply to the current comment"], ["e", "Edit the current comment"], ["o", "Open the line under the pointer in Neovim"],
       ["/ or Ctrl+F", "Find in the diff"], ["Ctrl+C", "Copy the selected text"], ["Ctrl+Enter", "Save a comment or reply"], ["Esc", "Cancel, close"], ["?", "Show or hide this list"]];
     return v_flex().absolute().top(44).right(14).w(420).p(10).gap(2).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_lg().text_size(12)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -953,7 +975,7 @@ export default class Review extends View {
       .child(this.smallIcon(`comment-${sticky ? "stuck" : f.row}`, "comment-plus", t, "Comment on the whole file", (_e, cx) => { cx.stop_propagation(); this.commentOn(f.path); }))
       .when(f.status !== "D", (e) => e.child(this.smallIcon(`nvim-${sticky ? "stuck" : f.row}`, "external-link", t, "Open in Neovim (o)", (_e, cx) => {
         cx.stop_propagation();
-        this.openInEditor(f.path, this.base.find((r) => r.file === f && (r.kind === "+" || r.kind === " "))?.new ?? 1);
+        this.openInEditor(f.path, this.base.find((r) => r.file === f && (r.kind === "+" || r.kind === " "))?.new ?? 1, this.view.b);
       })));
   }
 
@@ -1033,7 +1055,7 @@ export default class Review extends View {
     const notice = this.note || this.error, s = this.search, info = Boolean(this.note) && this.noteInfo;
     const fresh = this.comments.reduce((n, c) => n + this.unread(c), 0);
     const worker = this.sent && agents().find((x) => x.address === this.sent.address);
-    const icon = (id, name, on_click, active = false) => div().id(id).w(28).h(28).flex().items_center().justify_center().rounded(6).border_1()
+    const icon = (id, name, on_click, active = false) => div().id(id).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).w(28).h(28).flex().items_center().justify_center().rounded(6).border_1()
       .border_color(active ? t.accent : t.border).cursor_pointer().hover((st) => st.bg(t.hover)).on_click(on_click)
       .child(svg(`mods/review/${name}.svg`).size(16).text_color(t.foreground));
 
@@ -1043,8 +1065,8 @@ export default class Review extends View {
       .on_mouse_down("left", (_e, cx) => { this.handle.focus(); if (this.picker || this.keysOpen) { this.picker = null; this.keysOpen = false; cx.notify(); } })
       .on_key_down((e, cx) => {
         const mod = e.modifiers.control || e.modifiers.platform;
-        // Single keys only while the review itself has the focus, not a text box in it.
-        const key = !mod && !e.modifiers.alt && this.handle.is_focused() ? e.key : null;
+        // Single keys only while no text box in the review has the keyboard.
+        const key = !mod && !e.modifiers.alt && !TYPING.size ? e.key : null;
         if ((e.key === "f" && mod) || key === "/") this.openSearch(cx);
         else if (key === "n" || key === "p") this.stepThread(key === "n" ? 1 : -1, cx);
         else if (key === "]" || key === "[") this.stepFile(key === "]" ? 1 : -1, cx);
@@ -1073,7 +1095,7 @@ export default class Review extends View {
           .child(div().text_size(11).text_color(t.muted).child(plural(threadCount, "comment")))
           .child(icon("prev-comment", "chevron-up", (_e, cx) => this.stepThread(-1, cx)).tooltip("Previous comment (p)"))
           .child(icon("next-comment", "chevron-down", (_e, cx) => this.stepThread(1, cx)).tooltip("Next comment (n)"))))
-        .child(icon("comment-branch", "comment-plus", (_e, cx) => { this.commentOn(null); this.now(cx); this.scroll.scroll_to_item(0); }).tooltip("Comment on the branch as a whole"))
+        .child(icon("comment-branch", "comment-plus", (_e, cx) => { this.commentOn(null); this.now(cx); this.scroll.scroll_to_item(0); }).tooltip("Comment on the whole branch"))
         .child(icon("find", "search", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx)), s.open).tooltip("Find (/ or Ctrl+F)"))
         .child(icon("keys", "keyboard", (_e, cx) => { this.keysOpen = !this.keysOpen; cx.notify(); }, this.keysOpen).tooltip("Keyboard shortcuts (?)"))
         .when(fresh > 0, (e) => e.child(div().id("unread").h(28).px(10).flex().items_center().rounded(6).cursor_pointer().text_size(12).font_semibold()
@@ -1082,13 +1104,11 @@ export default class Review extends View {
         .when(Boolean(this.sent), (e) => e.child(h_flex().h(28).px(10).gap(6).items_center().rounded(6).border_1().border_color(t.working).text_size(12).text_color(t.working)
           .child(div().w(8).h(8).rounded(4).bg(t.working))
           .child(`Claude is working on the comments${worker ? ` · ${tabLabel(worker)}` : ""}`)))
-        .when(!this.sent && (open > 0 || Boolean(this.waiting)), (e) => e.child(div().id("send").h(28).px(12).flex().items_center().gap(6).rounded(6).cursor_pointer().text_size(12).font_semibold()
+        .when(!this.sent && (open > 0 || Boolean(this.waiting)), (e) => e.child(div().id("send").on_mouse_down("left", (_e, cx) => cx.stop_propagation()).h(28).px(12).flex().items_center().gap(6).rounded(6).cursor_pointer().text_size(12).font_semibold()
           .when(!this.waiting, (b) => b.bg(t.solid).text_color(t.solid_foreground))
           .when(Boolean(this.waiting), (b) => b.border_1().border_color(t.working).text_color(t.working))
           .on_click((_e, cx) => this.sendClicked(cx))
           .child(this.waiting ? "Waiting for Claude · cancel" : `Send ${open} to Claude`))))
-      .when(this.picker !== null && this.picker !== undefined, (e) => e.child(this.sendPicker(t)))
-      .when(Boolean(this.keysOpen), (e) => e.child(this.keysPanel(t)))
       .when(s.open, (e) => e.child(h_flex().h(38).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
         .child(div().w(320).h(28).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -1106,7 +1126,7 @@ export default class Review extends View {
         .child(`The checkout is now on ${this.current || "a detached HEAD"}: this shows its commits, not ${this.branch}'s.`)))
       .when(Boolean(notice), (e) => e.child(div().px(14).py(4).text_size(11).text_color(info ? t.muted : t.ansi1).child(notice)))
       .child(h_flex().flex_1().min_h(0)
-        .child(div().w(320).flex_none().h_full().relative().border_r(1).border_color(t.border).bg(t.surface)
+        .child(div().w(320).flex_none().h_full().relative().on_mouse_move(() => { this.hover = null; }).border_r(1).border_color(t.border).bg(t.surface)
           .child(v_flex().id("review-side").absolute().inset_0().overflow_y_scroll().p(6)
             .child(heading("Commits")).child(commits)
             .child(heading(picked === 1 ? "Files in this commit" : "Files")).child(files))
@@ -1120,7 +1140,10 @@ export default class Review extends View {
           .child(Scrollbar.new("review-diff").absolute().inset_0())
           .when(Boolean(this.stuck?.sticky), (e) => e.child(div().absolute().top(0).left(0).right(0).child(this.fileHeader(this.stuck.file, t, m, true))))
           .when(!this.files.length && !this.loading, (e) => e.child(div().absolute().top(10).px(14).text_color(t.dim).child("No changes.")))
-          .when(this.limited, (e) => e.child(div().absolute().bottom(6).right(16).text_size(11).text_color(t.dim).child(`Showing the first ${MAX_ROWS} lines`)))));
+          .when(this.limited, (e) => e.child(div().absolute().bottom(6).right(16).text_size(11).text_color(t.dim).child(`Showing the first ${MAX_ROWS} lines`)))))
+      // Last, so they draw over the diff.
+      .when(this.picker !== null && this.picker !== undefined, (e) => e.child(this.sendPicker(t)))
+      .when(Boolean(this.keysOpen), (e) => e.child(this.keysPanel(t)));
   }
 
   render() {

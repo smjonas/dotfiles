@@ -9,6 +9,12 @@ import { KINDS } from "./comments.js";
 
 /** Each open review tab by its key. */
 export const OWNERS = new Map();
+/** The text boxes that have the keyboard now: while one has it, letters are typed, not shortcuts. */
+export const TYPING = new Set();
+export function trackTyping(state) {
+  state.on("focus", () => TYPING.add(state));
+  state.on("blur", () => TYPING.delete(state));
+}
 
 export const plural = (n, word, many = word + "s") => `${n} ${n === 1 ? word : many}`;
 export const fileColor = (t, status) => (status === "A" ? t.ansi2 : status === "D" ? t.ansi1 : t.ansi3);
@@ -45,6 +51,7 @@ function draftState(view, placeholder, rows, submit) {
     if (empty !== view.empty) { view.empty = empty; cx.notify(); }
   });
   state.on("submit", (_e, cx) => submit(cx));
+  trackTyping(state);
   return state;
 }
 
@@ -123,6 +130,9 @@ export class Chunk extends Part {
         if (k < part.end) o.dragStart(k, e.modifiers.shift);
       })
       .on_mouse_move((e) => {
+        // The line under the pointer, for the o key.
+        const at = part.start + Math.floor((e.local_position?.y ?? -1) / zoom() / m.row);
+        o.hover = at >= part.start && at < part.end ? at : null;
         if (!o.drag) return;
         if (e.pressed_button !== "left") return o.dragEnd();
         const k = part.start + Math.floor((e.local_position?.y ?? -1) / zoom() / m.row);
@@ -204,7 +214,7 @@ export class Thread extends Part {
       .child(badge(c.status, color))
       .when(fresh > 0, (e) => e.child(badge(`${fresh} new`, t.accent)))
       .child(div().flex_none().text_size(11).text_color(t.muted).child(lines));
-    const card = v_flex().w(m.card).rounded(8).border_1().border_color(current ? t.accent : t.border).bg(t.popover).px(12).gap(4)
+    const card = v_flex().on_mouse_move(() => { o.hover = null; }).w(m.card).rounded(8).border_1().border_color(current ? t.accent : t.border).bg(t.popover).px(12).gap(4)
       .on_mouse_down("left", () => o.markSeen(c.id));
     if (folded) return div().id("thread").w_full().min_w(o.width).flex_none().py(4).pl(c.path ? m.gutters : 14).pr(20).text_size(small)
       .on_size_change((s) => o.heights.set(this.p.key, s.height / zoom()))
@@ -291,7 +301,7 @@ export class Composer extends Part {
     const o = this.owner, s = o?.sel;
     if (!s) return div();
     const t = theme(), m = o.m;
-    const lines = s.general ? "the branch as a whole" : s.whole ? s.path.split("/").pop() : s.first === s.last ? `line ${s.first}` : `lines ${s.first}–${s.last}`;
+    const lines = s.general ? "the whole branch" : s.whole ? s.path.split("/").pop() : s.first === s.last ? `line ${s.first}` : `lines ${s.first}–${s.last}`;
     return div().id("composer").w_full().min_w(o.width).flex_none().py(6).pl(s.general ? 14 : m.gutters).pr(20).text_size(Math.max(11, m.size - 2))
       .on_size_change((sz) => o.heights.set(this.p.key, sz.height / zoom()))
       .child(v_flex().w(m.card).rounded(8).border_1().border_color(t.accent).bg(t.popover).px(12).py(10).gap(6)
