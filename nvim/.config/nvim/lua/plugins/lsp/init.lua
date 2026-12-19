@@ -49,12 +49,35 @@ M.config = function()
       capabilities = capabilities,
       single_file_support = true,
     }
+    -- Per-server overrides on top of the shared opts
+    local overrides = {
+      -- The default also attaches to markdown, where it roots at the repo and
+      -- registers file watchers whose directory walk hangs the editor in big repos
+      tailwindcss = {
+        filetypes = {
+          "html",
+          "css",
+          "scss",
+          "sass",
+          "less",
+          "javascript",
+          "javascriptreact",
+          "typescript",
+          "typescriptreact",
+          "vue",
+          "svelte",
+        },
+      },
+    }
+    local customized_servers = { "lua_ls", "pylsp" }
     for _, server in ipairs(server_list) do
-      local customized_servers = { "lua_ls", "pylsp" }
+      local server_opts = opts
       if vim.tbl_contains(customized_servers, server) then
-        opts = vim.tbl_deep_extend("force", {}, require("plugins.lsp." .. server))
+        server_opts = vim.tbl_deep_extend("force", {}, opts, require("plugins.lsp." .. server))
+      elseif overrides[server] then
+        server_opts = vim.tbl_deep_extend("force", {}, opts, overrides[server])
       end
-      vim.lsp.config(server, opts)
+      vim.lsp.config(server, server_opts)
       vim.lsp.enable(server)
     end
   end
