@@ -22,8 +22,8 @@ Each entry starts with a header line:
 
 ## Steps
 
-1. **Find the file.** Use the argument if given. Otherwise take `.review/comments.md` in the main checkout, the folder above `git rev-parse --path-format=absolute --git-common-dir` (this works from a worktree too); from a folder holding several repos, look for `*/.review/comments.md` and ask which one when more than one has `open` entries.
-2. **Work through every `open` entry, in order.**
+1. **List your entries.** Run `python3 <this skill's base directory>/open_comments.py [path]` from the checkout you work in (pass the argument as `path` if given). It prints the comments file and the `open` entries that belong to this checkout, with each file's path in this checkout. That list is your work: entries it skips belong to other checkouts and stay untouched.
+2. **Work through every listed entry, in order.**
    - `question`: answer from the code and your context of the work. Keep the code unchanged; if the answer is "this should change", say so in the reply and leave the change to a follow-up.
    - `change`: make the change, then commit it with the project's commit conventions: one commit per entry, unless several entries ask for one change together. Run the tests that cover it when the project has them.
    - When a change request is unclear, or you think it makes the code worse, change nothing: reply with your question or reasoning and keep the entry `open`.
@@ -33,4 +33,4 @@ Each entry starts with a header line:
    Leave the human's comments, the code blocks and other entries as they are, and keep `.review/` out of commits.
 4. **Report.** In the chat, one line per entry you touched: `#N status: what you did or answered`.
 
-You're done when every entry that was `open` is `resolved`, `answered`, or still `open` with a reply from you saying why.
+You're done when every listed entry is `resolved`, `answered`, or still `open` with a reply from you saying why. Mention the skipped count from step 1 in the report.

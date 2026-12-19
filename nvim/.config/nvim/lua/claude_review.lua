@@ -176,8 +176,9 @@ function M.comment(kind)
   local main = main_checkout(root)
   local ctx = {
     main = main,
-    -- relative to the main checkout, so it includes .claude/worktrees/<name>/ in a worktree
-    path = (root .. "/" .. path):sub(#main + 2),
+    -- relative to the main checkout, so it includes .claude/worktrees/<name>/ in a
+    -- worktree; absolute for a worktree outside the main checkout
+    path = vim.startswith(root .. "/", main .. "/") and (root .. "/" .. path):sub(#main + 2) or (root .. "/" .. path),
     commit = commit,
     first = first,
     last = last,
