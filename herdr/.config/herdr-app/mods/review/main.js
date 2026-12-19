@@ -30,7 +30,9 @@ function perfLog(line) {
 const BASES = ["origin/dev", "origin/main", "origin/master"];
 // Sending the comments to Claude: the command it gets, and which session got them last, per checkout and branch.
 const COMMAND = "/review-comments";
+// Which session got them last, and HEAD when they went out (for "new since sent"), per checkout and branch.
 const TARGETS = () => `${home()}/.config/herdr-app/data/review-targets.json`;
+const ROUNDS = () => `${home()}/.config/herdr-app/data/review-rounds.json`;
 // How many replies of each comment were seen, by "<comments file>|<id>": more are new.
 const SEEN = () => `${home()}/.config/herdr-app/data/review-seen.json`;
 const BUSY = new Set(["working", "blocked"]);
@@ -196,6 +198,8 @@ export default class Review extends View {
     });
     this.targets = {};
     readTextFile(TARGETS()).then((t) => { this.targets = JSON.parse(t); }).catch(() => {});
+    this.rounds = {};
+    readTextFile(ROUNDS()).then((t) => { this.rounds = JSON.parse(t); this.invalidate(); }).catch(() => {});
     this.seen = null;
     this.seenLoaded = readTextFile(SEEN()).then((t) => { this.seen = JSON.parse(t); }).catch(() => {}).finally(() => { this.seen ??= {}; });
     cx.timer.every(3000, (cx) => { this.sendWhenIdle(cx); this.watchClaude(); this.poll(cx); });
@@ -298,6 +302,12 @@ export default class Review extends View {
     if (this.scope) return { newest: null, oldest: this.commits[last].sha };
     const ahead = +(await git(["rev-list", "--first-parent", "--count", "@{upstream}..HEAD"], this.where).catch(() => "0")).trim() || 0;
     return { newest: null, oldest: this.commits[Math.min(Math.max(ahead, 1), this.commits.length) - 1].sha };
+  }
+
+  /** How many commits came after the comments were last sent from here (0: none, or not sent). */
+  sinceSent() {
+    const sha = this.rounds[this.targetKey()];
+    return sha ? Math.max(0, this.commits.findIndex((c) => c.sha === sha)) : 0;
   }
 
   /** The chosen commits' indexes in this.commits: [newest, oldest], or null. */
@@ -765,6 +775,8 @@ export default class Review extends View {
       const r = await exec(`${home()}/.local/bin/hc`, ["send", a.address, COMMAND], { timeout: 30000 }).catch((e) => ({ code: 1, stderr: String(e.message ?? e) }));
       if (r.code !== 0) return this.say(`Couldn't send: ${(r.stderr || r.stdout || "").trim()}`);
       this.sent = { address: a.address, at: Date.now(), busy: false };
+      this.rounds[this.targetKey()] = this.head;
+      fs.writeFile(ROUNDS(), JSON.stringify(this.rounds, null, 1)).catch(() => {});
       this.say(null); this.invalidate({ threads: true });
     });
   }
@@ -781,8 +793,9 @@ export default class Review extends View {
     if (busy) { s.busy = true; return; }
     if (a && !s.busy && Date.now() - s.at < 20000) return;
     this.sent = null;
-    const fresh = this.comments.reduce((n, c) => n + this.unread(c), 0);
-    this.say(a ? `Claude is done${fresh ? `: ${plural(fresh, "new reply", "new replies")}` : ""}.` : "That Claude session has ended.", true);
+    const fresh = this.comments.reduce((n, c) => n + this.unread(c), 0), made = this.sinceSent();
+    const news = [fresh && plural(fresh, "new reply", "new replies"), made && `${plural(made, "new commit")} (see New since sent)`].filter(Boolean).join(", ");
+    this.say(a ? `Claude is done${news ? `: ${news}` : ""}.` : "That Claude session has ended.", true);
     this.invalidate({ threads: true });
   }
 
@@ -877,15 +890,20 @@ export default class Review extends View {
     this.stuck = this.parts.length ? this.topFile() : null;
 
     const range = this.pickedRange(), picked = range ? range[1] - range[0] + 1 : 0;
-    const all = Boolean(this.scope) && picked === this.commits.length;
+    const all = Boolean(this.scope) && picked === this.commits.length, made = this.sinceSent();
+    const sinceRow = made > 0 && this.sideRow("since-sent", range?.[0] === 0 && range?.[1] === made - 1, t,
+      (_e, cx) => { this.anchor = null; this.setPick({ newest: null, oldest: this.commits[made - 1].sha }, cx); },
+      div().flex_1().font_semibold().child("New since you sent the comments"), div().text_size(11).text_color(t.accent).child(plural(made, "commit")));
     const commits = v_flex().gap(1)
       .when(Boolean(this.scope), (e) => e.child(this.sideRow("all", all, t, (_e, cx) => { this.anchor = null; this.setPick({ newest: null, oldest: this.commits[this.commits.length - 1].sha }, cx); },
         div().flex_1().font_semibold().child(`All changes since ${this.scope.base}`), div().text_size(11).text_color(t.muted).child(plural(this.commits.length, "commit")))))
+      .when(Boolean(sinceRow), (e) => e.child(sinceRow))
       .child(div().px(8).pb(4).text_size(11).text_color(t.dim).child("Click a commit · Shift+click for a range"))
       .children(this.commits.map((c, i) => this.sideRow(`c-${c.sha}`, Boolean(range) && i >= range[0] && i <= range[1], t, (e, cx) => this.pickCommit(i, e.modifiers?.shift, cx),
         v_flex().flex_1().min_w(0)
           .child(div().truncate().child(c.subject))
           .child(h_flex().gap(6).text_size(11).child(div().flex_none().text_color(t.accent).child(short(c.sha)))
+            .when(i < made, (e) => e.child(badge("new", t.accent)))
             .child(div().truncate().text_color(t.muted).child(`${c.author} · ${c.when}`))))));
     const files = v_flex().gap(1).children(this.files.map((f) => {
       const parts = f.path.split("/"), name = parts.pop();
