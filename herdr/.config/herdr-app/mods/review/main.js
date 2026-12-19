@@ -209,11 +209,11 @@ export default class Review extends View {
       this.me = name.split(/\s+/)[0] || "Reviewer";
     });
     this.targets = {};
-    readTextFile(TARGETS()).then((t) => { this.targets = JSON.parse(t); }).catch(() => {});
+    readTextFile(TARGETS()).then((t) => { this.targets = JSON.parse(t) ?? {}; }).catch(() => {});
     this.rounds = {};
-    readTextFile(ROUNDS()).then((t) => { this.rounds = JSON.parse(t); this.invalidate(); }).catch(() => {});
+    readTextFile(ROUNDS()).then((t) => { this.rounds = JSON.parse(t) ?? {}; this.invalidate(); }).catch(() => {});
     this.seen = null;
-    this.seenLoaded = readTextFile(SEEN()).then((t) => { this.seen = JSON.parse(t); }).catch(() => {}).finally(() => { this.seen ??= {}; });
+    this.seenLoaded = readTextFile(SEEN()).then((t) => { this.seen = JSON.parse(t) ?? {}; }).catch(() => {}).finally(() => { this.seen ??= {}; });
     cx.timer.every(3000, (cx) => { this.sendWhenIdle(cx); this.watchClaude(); this.poll(cx); });
     let ticks = 0;
     cx.timer.every(50, (cx) => {
@@ -654,6 +654,53 @@ export default class Review extends View {
     this.goToThread(next.id, next.i, cx);
   }
 
+  /** Puts the next (by 1) or previous (by -1) file's name at the top. */
+  stepFile(by, cx) {
+    if (!this.files.length) return;
+    const at = this.files.indexOf(this.stuck?.file ?? this.topFile()?.file);
+    const next = this.files[Math.max(0, Math.min(this.files.length - 1, at < 0 ? 0 : at + by))];
+    this.jumpTo(this.parts.findIndex((p) => p.file === next), cx);
+    cx.notify();
+  }
+
+  /** Opens Neovim in a new tab at the selected lines, else the current comment's, else the top of the view. */
+  openInEditor(path, line) {
+    if (!path) {
+      const s = this.sel, c = this.threads.get(this.currentThread);
+      if (s?.path) [path, line] = [s.path, s.first ?? 1];
+      else if (c?.path) [path, line] = [c.path, c.first ?? 1];
+      else {
+        const y = this.scroll.offset().y;
+        let top = 0;
+        for (const p of this.parts) {
+          const h = this.partHeight(p);
+          if (p.kind === "chunk" && top + h > y) {
+            path = p.file.path;
+            for (let k = p.start + Math.max(0, Math.floor((y - top) / this.m.row)); k < this.base.length && this.base[k].file === p.file; k++)
+              if (this.base[k].kind === " " || this.base[k].kind === "+") { line = this.base[k].new; break; }
+            break;
+          }
+          top += h;
+        }
+      }
+    }
+    if (!path) return;
+    run("terminal.open", { argv: ["nvim", `+${line ?? 1}`, path], folder: this.where.cwd, place: "tab" });
+  }
+
+  /** The keyboard shortcuts, under the header (the keyboard icon or ?). */
+  keysPanel(t) {
+    const KEYS = [["n / p", "Next / previous comment"], ["u", "Next comment with new replies"], ["] / [", "Next / previous file"],
+      ["r", "Reply to the current comment"], ["e", "Edit the current comment"], ["o", "Open in Neovim (selected lines, current comment, else the top line)"],
+      ["/ or Ctrl+F", "Find in the diff"], ["Ctrl+C", "Copy the selected text"], ["Ctrl+Enter", "Save a comment or reply"], ["Esc", "Cancel, close"], ["?", "Show or hide this list"]];
+    return v_flex().absolute().top(44).right(14).w(420).p(10).gap(2).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_lg().text_size(12)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(div().pb(4).text_size(11).font_semibold().text_color(t.muted).child("KEYBOARD (when no text box has the cursor)"))
+      .children(KEYS.map(([k, what]) => h_flex().gap(10).items_center().min_h(22)
+        .child(div().w(90).flex_none().font_family(mono()).text_color(t.accent).child(k))
+        .child(div().flex_1().text_color(t.foreground).child(what))));
+  }
+
   openSearch(cx) {
     this.search.open = true;
     this.invalidate();
@@ -903,7 +950,11 @@ export default class Review extends View {
       .child(div().text_color(t.ansi2).child(`+${f.add}`)).child(div().text_color(t.ansi1).child(`−${f.del}`))
       .when(open > 0, (e) => e.child(badge(plural(open, "open comment"), t.ansi3)))
       .child(div().flex_1())
-      .child(this.smallIcon(`comment-${sticky ? "stuck" : f.row}`, "comment-plus", t, "Comment on the whole file", (_e, cx) => { cx.stop_propagation(); this.commentOn(f.path); }));
+      .child(this.smallIcon(`comment-${sticky ? "stuck" : f.row}`, "comment-plus", t, "Comment on the whole file", (_e, cx) => { cx.stop_propagation(); this.commentOn(f.path); }))
+      .when(f.status !== "D", (e) => e.child(this.smallIcon(`nvim-${sticky ? "stuck" : f.row}`, "external-link", t, "Open in Neovim (o)", (_e, cx) => {
+        cx.stop_propagation();
+        this.openInEditor(f.path, this.base.find((r) => r.file === f && (r.kind === "+" || r.kind === " "))?.new ?? 1);
+      })));
   }
 
   smallIcon(id, name, t, tip, on_click) {
@@ -989,10 +1040,19 @@ export default class Review extends View {
     return v_flex().id("review").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
       .on_window_mouse_up("left", () => this.dragEnd())
-      .on_mouse_down("left", (_e, cx) => { this.handle.focus(); if (this.picker) { this.picker = null; cx.notify(); } })
+      .on_mouse_down("left", (_e, cx) => { this.handle.focus(); if (this.picker || this.keysOpen) { this.picker = null; this.keysOpen = false; cx.notify(); } })
       .on_key_down((e, cx) => {
         const mod = e.modifiers.control || e.modifiers.platform;
-        if (e.key === "f" && mod) this.openSearch(cx);
+        // Single keys only while the review itself has the focus, not a text box in it.
+        const key = !mod && !e.modifiers.alt && this.handle.is_focused() ? e.key : null;
+        if ((e.key === "f" && mod) || key === "/") this.openSearch(cx);
+        else if (key === "n" || key === "p") this.stepThread(key === "n" ? 1 : -1, cx);
+        else if (key === "]" || key === "[") this.stepFile(key === "]" ? 1 : -1, cx);
+        else if (key === "u") this.nextUnread(cx);
+        else if ((key === "r" || key === "e") && this.threads.has(this.currentThread)) { this.request = { id: this.currentThread, action: key }; this.invalidate({ ids: [this.currentThread] }); this.now(cx); }
+        else if (key === "o") this.openInEditor();
+        else if (key === "?" || (key === "/" && e.modifiers.shift)) { this.keysOpen = !this.keysOpen; cx.notify(); }
+        else if (e.key === "escape" && this.keysOpen) { this.keysOpen = false; cx.notify(); }
         // Copies the text last selected in the diff, a file name or a comment.
         else if (e.key === "c" && mod && this.copied) cx.write_to_clipboard(this.copied);
         else if (e.key === "escape" && this.picker) { this.picker = null; cx.notify(); }
@@ -1011,10 +1071,11 @@ export default class Review extends View {
         .when(this.loading || this.busy, (e) => e.child(div().text_size(11).text_color(t.muted).child(this.busy ? "Saving…" : "Loading…")))
         .when(threadCount > 0, (e) => e.child(h_flex().gap(4).items_center()
           .child(div().text_size(11).text_color(t.muted).child(plural(threadCount, "comment")))
-          .child(icon("prev-comment", "chevron-up", (_e, cx) => this.stepThread(-1, cx)))
-          .child(icon("next-comment", "chevron-down", (_e, cx) => this.stepThread(1, cx)))))
+          .child(icon("prev-comment", "chevron-up", (_e, cx) => this.stepThread(-1, cx)).tooltip("Previous comment (p)"))
+          .child(icon("next-comment", "chevron-down", (_e, cx) => this.stepThread(1, cx)).tooltip("Next comment (n)"))))
         .child(icon("comment-branch", "comment-plus", (_e, cx) => { this.commentOn(null); this.now(cx); this.scroll.scroll_to_item(0); }).tooltip("Comment on the branch as a whole"))
-        .child(icon("find", "search", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx)), s.open))
+        .child(icon("find", "search", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx)), s.open).tooltip("Find (/ or Ctrl+F)"))
+        .child(icon("keys", "keyboard", (_e, cx) => { this.keysOpen = !this.keysOpen; cx.notify(); }, this.keysOpen).tooltip("Keyboard shortcuts (?)"))
         .when(fresh > 0, (e) => e.child(div().id("unread").h(28).px(10).flex().items_center().rounded(6).cursor_pointer().text_size(12).font_semibold()
           .bg(t.accent + "33").text_color(t.accent).hover((b) => b.bg(t.accent + "4d")).tooltip("Go to the next comment with new replies")
           .on_click((_e, cx) => this.nextUnread(cx)).child(plural(fresh, "new reply", "new replies"))))
@@ -1027,6 +1088,7 @@ export default class Review extends View {
           .on_click((_e, cx) => this.sendClicked(cx))
           .child(this.waiting ? "Waiting for Claude · cancel" : `Send ${open} to Claude`))))
       .when(this.picker !== null && this.picker !== undefined, (e) => e.child(this.sendPicker(t)))
+      .when(Boolean(this.keysOpen), (e) => e.child(this.keysPanel(t)))
       .when(s.open, (e) => e.child(h_flex().h(38).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
         .child(div().w(320).h(28).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())

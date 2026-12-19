@@ -153,7 +153,7 @@ export class Thread extends Part {
     const o = this.owner;
     if (o.blocked()) return o.say(o.blocked());
     this.editing = true; this.replying = false; this.kind = c.kind;
-    this.editDraft.set_value(c.comment); this.editor.empty = !c.comment.trim();
+    this.editDraft.set_value(c.comment); this.editor.empty = !c.comment.trim(); this.unfolded = true;
     cx.notify();
     cx.timer.after(60, () => this.editDraft.focus());
   }
@@ -175,9 +175,18 @@ export class Thread extends Part {
     });
   }
 
-  render() {
+  render(cx) {
     const o = this.owner, c = o?.threads.get(this.p.id);
     if (!c) return div();
+    // The tab's r or e key on this thread.
+    if (o.request?.id === c.id && cx) {
+      const action = o.request.action;
+      o.request = null;
+      if (!(o.claudeWorking() && c.status === "open")) {
+        if (action === "e" && c.status === "open") this.startEdit(c, cx);
+        else if (action === "r") { this.replying = true; this.editing = false; this.unfolded = true; cx.timer.after(60, () => this.draft.focus()); }
+      }
+    }
     const t = theme(), m = o.m, color = commentColor(t, c.status);
     const lines = !c.path ? "the whole branch" : c.first === null ? "the whole file" : c.first === c.last ? `line ${c.first}` : `lines ${c.first}–${c.last}`;
     const current = o.currentThread === c.id, small = Math.max(11, m.size - 2);
@@ -214,7 +223,7 @@ export class Thread extends Part {
             .child(button("delete-yes", "Delete", t, (_e, cx) => { this.deleting = false; o.act(["delete", String(c.id)], cx); }, { color: t.ansi1 }))
             .child(button("delete-no", "Cancel", t, (_e, cx) => { this.deleting = false; cx.notify(); })))
           .when(c.status !== "open", (e) => e.child(iconButton("fold", "chevron-up", t, "Fold", (_e, cx) => { this.unfolded = false; cx.notify(); })))
-          .when(!this.deleting && c.status === "open" && !this.editing, (e) => e.child(iconButton("edit", "pencil", t, late ? lateTip : "Edit", (_e, cx) => this.startEdit(c, cx), late)))
+          .when(!this.deleting && c.status === "open" && !this.editing, (e) => e.child(iconButton("edit", "pencil", t, late ? lateTip : "Edit (e)", (_e, cx) => this.startEdit(c, cx), late)))
           .when(!this.deleting, (e) => e.child(iconButton("delete", "trash", t, late ? lateTip : "Delete", (_e, cx) => {
             if (o.blocked()) return o.say(o.blocked());
             this.deleting = true; cx.notify();
@@ -253,10 +262,11 @@ export class Thread extends Part {
               .child(button("cancel", "Cancel", t, (_e, cx) => { this.replying = false; this.draft.blur(); cx.notify(); }, { tip: "Esc" })))
           : h_flex().pt(6).h(32).flex_none().gap(8).items_center()
             .child(button("reply", "Reply", t, (_e, cx) => {
+              this.unfolded = true;
               if (o.blocked()) return o.say(o.blocked());
               this.replying = true; this.editing = false; cx.notify();
               cx.timer.after(60, () => this.draft.focus());
-            }, { disabled: late, tip: late ? lateTip : null }))
+            }, { disabled: late, tip: late ? lateTip : "Reply (r)" }))
             .child(c.status === "open"
               ? button("resolve", "Resolve", t, (_e, cx) => o.act(["status", String(c.id), "resolved"], cx), { color: t.ansi2, disabled: late, tip: late ? lateTip : null })
               : button("reopen", "Reopen", t, (_e, cx) => o.act(["status", String(c.id), "open"], cx), { color: t.ansi3 }))));
