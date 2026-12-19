@@ -2,7 +2,6 @@
 name: review-comments
 description: Work through the open review comments that were written in Neovim and saved to .review/comments.md.
 disable-model-invocation: true
-argument-hint: "[path to comments.md]"
 ---
 
 The human reviews code in Neovim and saves comments to `.review/comments.md` in the repo's main checkout, also when the code is in one of its worktrees (the folder git-ignores itself). Each comment records the branch it is about. Your job: work through every `open` entry and reply in the file, so the thread stays next to the code it is about.
@@ -23,7 +22,7 @@ Each entry starts with a header line:
 
 ## Steps
 
-1. **List your entries.** Run `python3 <this skill's base directory>/open_comments.py [path]` from the checkout you work in (pass the argument as `path` if given). It prints the comments file and the `open` entries for the branch checked out here. That list is your work: entries for other branches stay untouched.
+1. **List your entries.** Run `python3 <this skill's base directory>/open_comments.py` from the checkout you work in. It prints the comments file and the `open` entries for the branch checked out here. That list is your work: entries for other branches stay untouched.
 2. **Work through every listed entry, in order.**
    - `question`: answer from the code and your context of the work. Keep the code unchanged; if the answer is "this should change", say so in the reply and leave the change to a follow-up.
    - `change`: make the change, then commit it with the project's commit conventions: one commit per entry, unless several entries ask for one change together. Run the tests that cover it when the project has them.
