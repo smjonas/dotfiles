@@ -55,18 +55,25 @@ local function with_target(fn)
   pick_target(fn)
 end
 
--- The file and commit a buffer shows: diffview and fugitive buffers show a file
--- at some commit, others the working tree
+-- The file and commit the current window shows: diffview and fugitive windows can
+-- show a file at some commit (also in worktrees), others the working tree
 local function location(bufnr)
-  local name = vim.api.nvim_buf_get_name(bufnr)
-  local root, rev, path = name:match("^diffview://(.-)/%.git/([^/]+)/(.+)$")
-  if not root then
-    root, rev, path = name:match("^fugitive://(.-)/%.git//(%x+)/(.+)$")
+  local ok, lib = pcall(require, "diffview.lib")
+  local view = ok and lib.get_current_view()
+  if view and view.cur_layout then
+    local win = vim.api.nvim_get_current_win()
+    for _, w in ipairs(view.cur_layout.windows or {}) do
+      if w.id == win and w.file then
+        local rev = w.file.rev
+        local commit = rev and rev.type == 2 and rev.commit or nil -- RevType.COMMIT
+        return w.file.absolute_path, commit and commit:sub(1, 10)
+      end
+    end
   end
-  if root then
-    -- diffview uses ":0:" for the index; that's what the working tree will get
-    rev = rev:match("^%x+$") and rev:sub(1, 10) or nil
-    return root .. "/" .. path, rev
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name:match("^fugitive://") then
+    local commit = (vim.fn.FugitiveParse(name)[1] or ""):match("^(%x+):")
+    return vim.fn.FugitiveReal(name), commit and commit:sub(1, 10)
   end
   return name, nil
 end
@@ -174,7 +181,12 @@ function M.comment(kind)
   end)
 end
 
--- Opens diffview for the last <count> commits (and uncommitted changes)
+-- Lists the last <count> commits in diffview, each with its own diff
+function M.history_last_commits()
+  vim.cmd("DiffviewFileHistory --range=HEAD~" .. vim.v.count1 .. "..HEAD")
+end
+
+-- Opens one combined diff of the last <count> commits (and uncommitted changes)
 function M.diff_last_commits()
   vim.cmd("DiffviewOpen HEAD~" .. vim.v.count1)
 end
@@ -223,7 +235,8 @@ function M.setup()
   map("n", "<leader>xt", function()
     pick_target()
   end, { desc = "claude: pick [t]arget session" })
-  map("n", "<leader>gv", M.diff_last_commits, { desc = "[g]it diff[v]iew of last [count] commits" })
+  map("n", "<leader>gv", M.history_last_commits, { desc = "[g]it diff[v]iew of last [count] commits, one by one" })
+  map("n", "<leader>gV", M.diff_last_commits, { desc = "[g]it diff[V]iew of last [count] commits, combined" })
   map("n", "<leader>gm", M.diff_branch, { desc = "[g]it diffview of branch since [m]erge-base" })
 end
 
