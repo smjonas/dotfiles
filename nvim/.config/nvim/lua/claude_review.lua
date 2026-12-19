@@ -1,6 +1,6 @@
 -- Review comments and questions about the selected code, saved to
--- .review/comments.md at the top of the repo (or worktree). The folder ignores
--- itself. Claude works through the open entries with /review-comments and replies there.
+-- .review/comments.md in the repo's main checkout (also for its worktrees). The
+-- folder ignores itself. Claude works through the open entries with /review-comments and replies there.
 local M = {}
 
 local FILE = ".review/comments.md"
@@ -44,9 +44,23 @@ local function location(bufnr)
   return root, name:sub(#root + 2), commit and commit:sub(1, 10)
 end
 
+-- The main checkout of the repo whose worktree is <root> (<root> itself when it's
+-- not a linked worktree), so comments survive deleting a worktree
+local function main_checkout(root)
+  local res = vim.system({ "git", "-C", root, "rev-parse", "--git-common-dir" }, { text = true }):wait()
+  if res.code ~= 0 then
+    return root
+  end
+  local git_dir = vim.trim(res.stdout)
+  if git_dir:sub(1, 1) ~= "/" then
+    git_dir = root .. "/" .. git_dir
+  end
+  return vim.fn.fnamemodify(vim.fs.normalize(git_dir), ":h")
+end
+
 local function review_root()
-  local root = location(vim.api.nvim_get_current_buf())
-  return root or git_toplevel(vim.fn.getcwd())
+  local root = location(vim.api.nvim_get_current_buf()) or git_toplevel(vim.fn.getcwd())
+  return root and main_checkout(root)
 end
 
 local function selected_range()
@@ -86,7 +100,7 @@ local function next_id(lines)
 end
 
 local function save(kind, text, ctx)
-  local path = ensure_file(ctx.root)
+  local path = ensure_file(ctx.main)
   local existing = vim.fn.readfile(path)
   local id = next_id(existing)
   local lines = ctx.first == ctx.last and tostring(ctx.first) or (ctx.first .. "-" .. ctx.last)
@@ -125,8 +139,6 @@ local function compose(title, on_submit)
     height = 6,
     border = "rounded",
     title = " " .. title .. " ",
-    footer = " :wq save · :q! cancel ",
-    footer_pos = "right",
   })
   vim.wo[win].wrap = true
 
@@ -161,9 +173,11 @@ function M.comment(kind)
     vim.notify("Not in a git repo", vim.log.levels.WARN)
     return
   end
+  local main = main_checkout(root)
   local ctx = {
-    root = root,
-    path = path,
+    main = main,
+    -- relative to the main checkout, so it includes .claude/worktrees/<name>/ in a worktree
+    path = (root .. "/" .. path):sub(#main + 2),
     commit = commit,
     first = first,
     last = last,
