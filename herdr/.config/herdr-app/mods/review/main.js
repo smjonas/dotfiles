@@ -1098,7 +1098,7 @@ export default class Review extends View {
               .on_key_down((e, cx) => { if (e.key === "escape") { this.stopTitle(); cx.stop_propagation(); } })
               .child(div().flex_1().min_w(0).h(24).px(6).flex().items_center().rounded(5).border_1().border_color(t.accent).bg(t.background)
                 .child(Input.new(this.titleInput).h_full().text_size(12).text_color(t.foreground)))
-              .child(this.smallIcon("title-nvim", "file-pen", t, "The whole message in Neovim", (_e, cx) => { cx.stop_propagation(); this.reword(c); }))
+              .child(this.smallIcon("title-nvim", "file-pen", t, "Edit the full commit message in Neovim", (_e, cx) => { cx.stop_propagation(); this.reword(c); }))
             : div().truncate().child(c.subject))
           .child(h_flex().gap(6).text_size(11).child(div().flex_none().text_color(t.accent).child(short(c.sha)))
             .when(i < made, (e) => e.child(badge("new", t.accent)))
