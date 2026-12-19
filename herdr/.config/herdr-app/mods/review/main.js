@@ -31,6 +31,8 @@ const BASES = ["origin/dev", "origin/main", "origin/master"];
 // Sending the comments to Claude: the command it gets, and which session got them last, per checkout and branch.
 const COMMAND = "/review-comments";
 const TARGETS = () => `${home()}/.config/herdr-app/data/review-targets.json`;
+// How many replies of each comment were seen, by "<comments file>|<id>": more are new.
+const SEEN = () => `${home()}/.config/herdr-app/data/review-seen.json`;
 const BUSY = new Set(["working", "blocked"]);
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 // On dev, its latest commits to choose from; on a branch, all its own (up to MAX_BRANCH).
@@ -194,7 +196,9 @@ export default class Review extends View {
     });
     this.targets = {};
     readTextFile(TARGETS()).then((t) => { this.targets = JSON.parse(t); }).catch(() => {});
-    cx.timer.every(3000, (cx) => { this.sendWhenIdle(cx); this.poll(cx); });
+    this.seen = null;
+    this.seenLoaded = readTextFile(SEEN()).then((t) => { this.seen = JSON.parse(t); }).catch(() => {}).finally(() => { this.seen ??= {}; });
+    cx.timer.every(3000, (cx) => { this.sendWhenIdle(cx); this.watchClaude(); this.poll(cx); });
     let ticks = 0;
     cx.timer.every(50, (cx) => {
       if (this.searchTyped && Date.now() - this.searchTyped > 150) { this.searchTyped = 0; this.find(this.searchInput.value(), cx); }
@@ -228,7 +232,8 @@ export default class Review extends View {
   // belong to that part and the tab wouldn't redraw, leaving it on parts already released.
   now(cx) { if (this.dirty) this.rebuild(cx); cx.notify(); }
 
-  say(text) { this.note = text; this.invalidate(); }
+  /** A line under the header: an error (red) unless `info`. */
+  say(text, info = false) { this.note = text; this.noteInfo = info; this.invalidate(); }
 
   /** Reloads when the checkout moved (a new commit, another branch) or the comments changed. */
   poll(cx) {
@@ -315,13 +320,13 @@ export default class Review extends View {
 
   setPick(pick, cx) {
     if (pick && this.pick && pick.newest === this.pick.newest && pick.oldest === this.pick.oldest) return;
-    this.pick = pick; this.loading = true;
-    cx.spawn(async () => {
+    this.pick = pick; this.loading = true; this.invalidate();
+    // Not cx.spawn: a commit link in a thread calls this with the thread's cx, and the new diff may drop that thread.
+    (async () => {
       try { await this.loadDiff(); await this.placeComments(); this.error = null; }
       catch (e) { this.error = String(e.message ?? e); }
       finally { this.loading = false; this.invalidate(); }
-    });
-    cx.notify();
+    })();
   }
 
   async loadDiff() {
@@ -353,7 +358,51 @@ export default class Review extends View {
     this.commentsFile = file;
     this.commentsRaw = (await readTextFile(file, { on: this.where.on }).catch(() => null)) ?? "";
     this.comments = entries;
+    await this.seenLoaded;
+    // First seen: everything so far counts as read. Replies by me are read too.
+    let changed = false;
+    for (const c of entries) {
+      const key = `${file}|${c.id}`, seen = this.seen[key];
+      const mine = seen !== undefined && c.replies.slice(seen).every((r) => r.by === this.me);
+      if (seen === undefined || mine && seen !== c.replies.length) { this.seen[key] = c.replies.length; changed = true; }
+    }
+    if (changed) this.saveSeen();
     await this.placeComments();
+  }
+
+  /** How many of the comment's replies are new to me. */
+  unread(c) {
+    const seen = this.seen?.[`${this.commentsFile}|${c.id}`];
+    return seen === undefined ? 0 : Math.max(0, c.replies.length - seen);
+  }
+
+  markSeen(id) {
+    const c = this.threads.get(id);
+    if (!c || !this.unread(c)) return;
+    this.seen[`${this.commentsFile}|${id}`] = c.replies.length;
+    this.saveSeen();
+    this.invalidate({ ids: [id] });
+  }
+
+  saveSeen() { fs.writeFile(SEEN(), JSON.stringify(this.seen)).catch(() => {}); }
+
+  /** The next thread with new replies after the current one; jumps there and marks it read. */
+  nextUnread(cx) {
+    const list = this.parts.map((p, i) => ({ p, i })).filter(({ p }) => p.kind === "thread" && this.unread(this.threads.get(p.id)));
+    if (!list.length) return;
+    const at = list.findIndex(({ p }) => p.id === this.currentThread);
+    const next = list[(at + 1) % list.length];
+    this.goToThread(next.p.id, next.i, cx);
+  }
+
+  /** Jumps to thread `id` (part `index`), marks it current and read. */
+  goToThread(id, index, cx) {
+    this.invalidate({ ids: [this.currentThread, id] });
+    this.currentThread = id;
+    this.markSeen(id);
+    const focus = this.threads.get(id)?.focus;
+    if (focus >= 0) this.lastJump = { id, index: this.jumpToRow(focus, cx) };
+    else { this.now(cx); this.jumpTo(index, cx); this.lastJump = { id, index }; }
   }
 
   /** The row (an index into this.base) showing `line` of `path` on that side, or -1. */
@@ -536,11 +585,7 @@ export default class Review extends View {
     const j = this.lastJump, at = j && Math.abs(this.partTop(j.index) - y) < 4 ? list.findIndex((x) => x.id === j.id) : -1;
     const next = at >= 0 ? list[(at + by + list.length) % list.length]
       : by > 0 ? list.find((x) => x.top > y + 2) ?? list[0] : [...list].reverse().find((x) => x.top < y - 2) ?? list[list.length - 1];
-    this.invalidate({ ids: [this.currentThread, next.id] });
-    this.currentThread = next.id;
-    const focus = this.threads.get(next.id)?.focus;
-    if (focus >= 0) this.lastJump = { id: next.id, index: this.jumpToRow(focus, cx) };
-    else { this.jumpTo(next.i, cx); this.now(cx); this.lastJump = { id: next.id, index: next.i }; }
+    this.goToThread(next.id, next.i, cx);
   }
 
   openSearch(cx) {
@@ -695,7 +740,7 @@ export default class Review extends View {
 
   /** The Send to Claude button. */
   sendClicked(cx) {
-    if (this.waiting) { this.waiting = null; this.say("Not sent."); return this.now(cx); }
+    if (this.waiting) { this.waiting = null; this.say("Not sent.", true); return this.now(cx); }
     if (this.picker) { this.picker = null; return cx.notify(); }
     if (this.blocked()) return this.say(this.blocked());
     cx.spawn(async (cx) => {
@@ -712,14 +757,33 @@ export default class Review extends View {
     fs.writeFile(TARGETS(), JSON.stringify(this.targets, null, 1)).catch(() => {});
     const now = agents().find((x) => x.address === a.address);
     if (!now) return this.say("That Claude session has ended.");
-    if (BUSY.has(now.status)) { this.waiting = a.address; this.say(`Claude in ${tabLabel(now)} is busy: the comments go out once it's done.`); return; }
+    if (BUSY.has(now.status)) { this.waiting = a.address; this.say(`Claude in ${tabLabel(now)} is busy: the comments go out once it's done.`, true); return; }
     this.waiting = null;
-    this.note = `Sending the comments to Claude in ${tabLabel(now)}…`; this.invalidate();
+    this.say(`Sending the comments to Claude in ${tabLabel(now)}…`, true);
     cx.spawn(async () => {
       // hc send pastes and presses Enter; it waits while someone is typing there.
       const r = await exec(`${home()}/.local/bin/hc`, ["send", a.address, COMMAND], { timeout: 30000 }).catch((e) => ({ code: 1, stderr: String(e.message ?? e) }));
-      this.say(r.code === 0 ? `Sent to Claude in ${tabLabel(now)}: it replies here as it works through the comments.` : `Couldn't send: ${(r.stderr || r.stdout || "").trim()}`);
+      if (r.code !== 0) return this.say(`Couldn't send: ${(r.stderr || r.stdout || "").trim()}`);
+      this.sent = { address: a.address, at: Date.now(), busy: false };
+      this.say(null); this.invalidate({ threads: true });
     });
+  }
+
+  /** Claude is working through the comments sent from here: edits would come too late. */
+  claudeWorking() { return Boolean(this.sent); }
+
+  /** Every 3 s: is Claude still on the comments sent? Done once it went busy and then not, or
+   *  (it may finish between two looks) 20 s after sending without ever looking busy. */
+  watchClaude() {
+    const s = this.sent;
+    if (!s) return;
+    const a = agents().find((x) => x.address === s.address), busy = a && BUSY.has(a.status);
+    if (busy) { s.busy = true; return; }
+    if (a && !s.busy && Date.now() - s.at < 20000) return;
+    this.sent = null;
+    const fresh = this.comments.reduce((n, c) => n + this.unread(c), 0);
+    this.say(a ? `Claude is done${fresh ? `: ${plural(fresh, "new reply", "new replies")}` : ""}.` : "That Claude session has ended.", true);
+    this.invalidate({ threads: true });
   }
 
   /** Every 3 s: a session that was busy gets the comments once it's idle. */
@@ -734,7 +798,7 @@ export default class Review extends View {
   startClaude() {
     this.picker = null;
     run("terminal.open", { argv: [`${home()}/.local/bin/claude-neocargo`, COMMAND], folder: this.where.cwd, place: "tab" });
-    this.say("Started Claude in a new tab: it works through the comments right away.");
+    this.say("Started Claude in a new tab: it works through the comments right away.", true);
   }
 
   sendPicker(t) {
@@ -834,7 +898,9 @@ export default class Review extends View {
         div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.add}`), div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.del}`));
     }));
     const heading = (text) => div().px(8).pt(10).pb(4).text_size(11).font_semibold().text_color(t.foreground).child(text.toUpperCase());
-    const notice = this.note || this.error, s = this.search;
+    const notice = this.note || this.error, s = this.search, info = Boolean(this.note) && this.noteInfo;
+    const fresh = this.comments.reduce((n, c) => n + this.unread(c), 0);
+    const worker = this.sent && agents().find((x) => x.address === this.sent.address);
     const icon = (id, name, on_click, active = false) => div().id(id).w(28).h(28).flex().items_center().justify_center().rounded(6).border_1()
       .border_color(active ? t.accent : t.border).cursor_pointer().hover((st) => st.bg(t.hover)).on_click(on_click)
       .child(svg(`mods/review/${name}.svg`).size(16).text_color(t.foreground));
@@ -868,7 +934,13 @@ export default class Review extends View {
           .child(icon("next-comment", "chevron-down", (_e, cx) => this.stepThread(1, cx)))))
         .child(icon("comment-branch", "comment-plus", (_e, cx) => { this.commentOn(null); this.now(cx); this.scroll.scroll_to_item(0); }).tooltip("Comment on the branch as a whole"))
         .child(icon("find", "search", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx)), s.open))
-        .when(open > 0 || Boolean(this.waiting), (e) => e.child(div().id("send").h(28).px(12).flex().items_center().gap(6).rounded(6).cursor_pointer().text_size(12).font_semibold()
+        .when(fresh > 0, (e) => e.child(div().id("unread").h(28).px(10).flex().items_center().rounded(6).cursor_pointer().text_size(12).font_semibold()
+          .bg(t.accent + "33").text_color(t.accent).hover((b) => b.bg(t.accent + "4d")).tooltip("Go to the next comment with new replies")
+          .on_click((_e, cx) => this.nextUnread(cx)).child(plural(fresh, "new reply", "new replies"))))
+        .when(Boolean(this.sent), (e) => e.child(h_flex().h(28).px(10).gap(6).items_center().rounded(6).border_1().border_color(t.working).text_size(12).text_color(t.working)
+          .child(div().w(8).h(8).rounded(4).bg(t.working))
+          .child(`Claude is working on the comments${worker ? ` · ${tabLabel(worker)}` : ""}`)))
+        .when(!this.sent && (open > 0 || Boolean(this.waiting)), (e) => e.child(div().id("send").h(28).px(12).flex().items_center().gap(6).rounded(6).cursor_pointer().text_size(12).font_semibold()
           .when(!this.waiting, (b) => b.bg(t.solid).text_color(t.solid_foreground))
           .when(Boolean(this.waiting), (b) => b.border_1().border_color(t.working).text_color(t.working))
           .on_click((_e, cx) => this.sendClicked(cx))
@@ -889,7 +961,7 @@ export default class Review extends View {
         .child(div().text_size(11).text_color(t.muted).child("Enter next · Shift+Enter previous · Esc closes"))))
       .when(moved, (e) => e.child(div().px(14).py(4).text_size(11).text_color(t.blocked).bg(t.surface)
         .child(`The checkout is now on ${this.current || "a detached HEAD"}: this shows its commits, not ${this.branch}'s.`)))
-      .when(Boolean(notice), (e) => e.child(div().px(14).py(4).text_size(11).text_color(t.ansi1).child(notice)))
+      .when(Boolean(notice), (e) => e.child(div().px(14).py(4).text_size(11).text_color(info ? t.muted : t.ansi1).child(notice)))
       .child(h_flex().flex_1().min_h(0)
         .child(div().w(320).flex_none().h_full().relative().border_r(1).border_color(t.border).bg(t.surface)
           .child(v_flex().id("review-side").absolute().inset_0().overflow_y_scroll().p(6)

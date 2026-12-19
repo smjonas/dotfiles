@@ -10,7 +10,7 @@ import { KINDS } from "./comments.js";
 /** Each open review tab by its key. */
 export const OWNERS = new Map();
 
-export const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+export const plural = (n, word, many = word + "s") => `${n} ${n === 1 ? word : many}`;
 export const fileColor = (t, status) => (status === "A" ? t.ansi2 : status === "D" ? t.ansi1 : t.ansi3);
 export const commentColor = (t, status) => (status === "resolved" ? t.ansi2 : status === "answered" ? t.ansi4 : t.ansi3);
 
@@ -28,10 +28,10 @@ export function button(id, label, t, on_click, { solid = false, color = null, ti
 }
 
 /** A small icon button, as on a GitLab comment: pencil, trash. */
-function iconButton(id, name, t, tip, on_click) {
-  return div().id(id).w(24).h(24).flex().items_center().justify_center().rounded(6).cursor_pointer()
-    .hover((s) => s.bg(t.hover)).tooltip(tip).on_click(on_click)
-    .child(svg(`mods/review/${name}.svg`).size(14).text_color(t.muted));
+function iconButton(id, name, t, tip, on_click, disabled = false) {
+  return div().id(id).w(24).h(24).flex().flex_none().items_center().justify_center().rounded(6).tooltip(tip)
+    .when(!disabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(on_click))
+    .child(svg(`mods/review/${name}.svg`).size(14).text_color(disabled ? t.dim : t.muted));
 }
 
 /** A text box's state that redraws its view when it turns empty or not (for the Save button),
@@ -179,27 +179,45 @@ export class Thread extends Part {
     if (!c) return div();
     const t = theme(), m = o.m, color = commentColor(t, c.status);
     const lines = !c.path ? "the whole branch" : c.first === null ? "the whole file" : c.first === c.last ? `line ${c.first}` : `lines ${c.first}–${c.last}`;
-    const current = o.currentThread === c.id;
-    const small = Math.max(11, m.size - 2);
+    const current = o.currentThread === c.id, small = Math.max(11, m.size - 2);
     const text = (id, md) => TextView.markdown(id, commentMd(md)).selectable(true).on_selection_change((sel) => { o.copied = sel?.text ?? null; });
+    // Claude is on the comments: edits and replies now would come too late for it.
+    const late = o.claudeWorking() && c.status === "open", lateTip = "Claude is working on the comments";
+    const fresh = o.unread(c), firstNew = c.replies.length - fresh;
+    // Resolved and answered threads fold to one line, as in GitLab; a click unfolds them.
+    const folded = c.status !== "open" && !this.unfolded && !this.editing && !this.replying;
+    const last = c.replies[c.replies.length - 1];
+    const head = h_flex().h(24).flex_none().gap(8).items_center()
+      .child(div().w(3).h(16).rounded(2).bg(color))
+      .child(div().font_semibold().child(`#${c.id}`))
+      .child(badge(KINDS[c.kind] ?? c.kind, c.kind === "change" ? t.ansi5 : t.ansi6))
+      .child(badge(c.status, color))
+      .when(fresh > 0, (e) => e.child(badge(`${fresh} new`, t.accent)))
+      .child(div().flex_none().text_size(11).text_color(t.muted).child(lines));
+    const card = v_flex().w(m.card).rounded(8).border_1().border_color(current ? t.accent : t.border).bg(t.popover).px(12).gap(4)
+      .on_mouse_down("left", () => o.markSeen(c.id));
+    if (folded) return div().id("thread").w_full().min_w(o.width).flex_none().py(4).pl(c.path ? m.gutters : 14).pr(20).text_size(small)
+      .on_size_change((s) => o.heights.set(this.p.key, s.height / zoom()))
+      .child(card.id("fold").py(6).cursor_pointer().hover((st) => st.bg(t.hover)).tooltip("Show the thread")
+        .on_click((_e, cx) => { this.unfolded = true; o.markSeen(c.id); cx.notify(); })
+        .child(head.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted)
+          .child(last ? `${last.by}: ${last.text.split("\n")[0]}` : c.comment.split("\n")[0]))
+          .child(svg("mods/review/chevron-down.svg").size(14).flex_none().text_color(t.muted))));
+    const commitsIn = (text) => [...new Set(text.match(/\b[0-9a-f]{7,40}\b/g) ?? [])]
+      .map((sha) => o.commits.findIndex((x) => x.sha.startsWith(sha))).filter((i) => i >= 0);
     return div().id("thread").w_full().min_w(o.width).flex_none().py(6).pl(c.path ? m.gutters : 14).pr(20).text_size(small)
       .on_size_change((s) => o.heights.set(this.p.key, s.height / zoom()))
-      .child(v_flex().w(m.card).rounded(8).border_1().border_color(current ? t.accent : t.border).bg(t.popover).px(12).py(10).gap(4)
-        .child(h_flex().h(24).flex_none().gap(8).items_center()
-          .child(div().w(3).h(16).rounded(2).bg(color))
-          .child(div().font_semibold().child(`#${c.id}`))
-          .child(badge(KINDS[c.kind] ?? c.kind, c.kind === "change" ? t.ansi5 : t.ansi6))
-          .child(badge(c.status, color))
-          .child(div().text_size(11).text_color(t.muted).child(lines))
-          .child(div().flex_1())
+      .child(card.py(10)
+        .child(head.child(div().flex_1())
           .when(this.deleting, (e) => e.child(div().text_size(11).text_color(t.muted).child(`Delete #${c.id} and its replies?`))
             .child(button("delete-yes", "Delete", t, (_e, cx) => { this.deleting = false; o.act(["delete", String(c.id)], cx); }, { color: t.ansi1 }))
             .child(button("delete-no", "Cancel", t, (_e, cx) => { this.deleting = false; cx.notify(); })))
-          .when(!this.deleting && c.status === "open" && !this.editing, (e) => e.child(iconButton("edit", "pencil", t, "Edit", (_e, cx) => this.startEdit(c, cx))))
-          .when(!this.deleting, (e) => e.child(iconButton("delete", "trash", t, "Delete", (_e, cx) => {
+          .when(c.status !== "open", (e) => e.child(iconButton("fold", "chevron-up", t, "Fold", (_e, cx) => { this.unfolded = false; cx.notify(); })))
+          .when(!this.deleting && c.status === "open" && !this.editing, (e) => e.child(iconButton("edit", "pencil", t, late ? lateTip : "Edit", (_e, cx) => this.startEdit(c, cx), late)))
+          .when(!this.deleting, (e) => e.child(iconButton("delete", "trash", t, late ? lateTip : "Delete", (_e, cx) => {
             if (o.blocked()) return o.say(o.blocked());
             this.deleting = true; cx.notify();
-          }))))
+          }, late))))
         .when(Boolean(c.note), (e) => e.child(div().text_color(t.ansi3).child(c.note))
           .child(div().px(8).py(4).rounded(4).bg(t.surface).font_family(mono()).text_color(t.muted)
             .child(TextView.markdown("code", plainMd(c.code.split("\n").slice(0, 4).join("\n"))).selectable(true))))
@@ -209,12 +227,19 @@ export class Thread extends Part {
             .child(kindPicker(this, t))
             .child(field(Textarea.new(this.editDraft)))
             .child(h_flex().h(32).gap(8).items_center()
-              .child(button("save-edit", o.busy ? "Saving…" : "Save", t, (_e, cx) => this.saveEdit(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.editor.empty || o.busy }))
+              .child(button("save-edit", o.busy ? "Saving…" : "Save", t, (_e, cx) => this.saveEdit(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.editor.empty || o.busy || late }))
               .child(button("cancel-edit", "Cancel", t, (_e, cx) => this.stopEdit(cx), { tip: "Esc" })))
           : div().w_full().child(text("comment", c.comment)))
-        .children(c.replies.map((r, i) => v_flex().pt(6).flex_none()
-          .child(div().font_semibold().text_color(r.by === "Claude" ? t.accent : t.foreground).child(`${r.by}:`))
-          .child(div().w_full().child(text(`reply-${i}`, r.text)))))
+        .children(c.replies.map((r, i) => v_flex().mt(6).flex_none().when(i >= firstNew, (e) => e.pl(8).border_l_2().border_color(t.accent))
+          .child(h_flex().gap(6).items_center()
+            .child(div().font_semibold().text_color(r.by === "Claude" ? t.accent : t.foreground).child(`${r.by}:`))
+            .when(i >= firstNew, (e) => e.child(div().text_size(10).text_color(t.accent).child("new"))))
+          .child(div().w_full().child(text(`reply-${i}`, r.text)))
+          // A commit the reply names: a click shows it.
+          .children(commitsIn(r.text).map((k) => h_flex().id(`commit-${i}-${k}`).mt(2).gap(6).items_center().cursor_pointer()
+            .text_size(11).text_color(t.accent).rounded(4).px(4).hover((st) => st.bg(t.hover)).tooltip("Show this commit")
+            .on_click((_e, cx) => o.pickCommit(k, false, cx))
+            .child(`→ ${o.commits[k].sha.slice(0, 10)} ${o.commits[k].subject}`)))))
         .child(this.replying
           ? v_flex().pt(8).gap(6).flex_none()
             .child(field(Textarea.new(this.draft)).on_key_down((e, cx) => {
@@ -223,16 +248,16 @@ export class Thread extends Part {
               cx.stop_propagation(); cx.notify();
             }))
             .child(h_flex().h(32).gap(8).items_center()
-              .child(button("send", o.busy ? "Saving…" : "Reply", t, (_e, cx) => this.send(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.empty || o.busy }))
+              .child(button("send", o.busy ? "Saving…" : "Reply", t, (_e, cx) => this.send(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.empty || o.busy || late }))
               .child(button("cancel", "Cancel", t, (_e, cx) => { this.replying = false; this.draft.blur(); cx.notify(); }, { tip: "Esc" })))
           : h_flex().pt(6).h(32).flex_none().gap(8).items_center()
             .child(button("reply", "Reply", t, (_e, cx) => {
               if (o.blocked()) return o.say(o.blocked());
               this.replying = true; this.editing = false; cx.notify();
               cx.timer.after(60, () => this.draft.focus());
-            }))
+            }, { disabled: late, tip: late ? lateTip : null }))
             .child(c.status === "open"
-              ? button("resolve", "Resolve", t, (_e, cx) => o.act(["status", String(c.id), "resolved"], cx), { color: t.ansi2 })
+              ? button("resolve", "Resolve", t, (_e, cx) => o.act(["status", String(c.id), "resolved"], cx), { color: t.ansi2, disabled: late, tip: late ? lateTip : null })
               : button("reopen", "Reopen", t, (_e, cx) => o.act(["status", String(c.id), "open"], cx), { color: t.ansi3 }))));
   }
 }
