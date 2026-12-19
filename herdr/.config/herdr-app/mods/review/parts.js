@@ -66,6 +66,15 @@ const commentMd = (text) => (text || " ").replace(/\n/g, "  \n");
 // A text field keeps its clicks: the tab focuses itself on a press for Ctrl+F otherwise.
 const field = (el) => div().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(el);
 
+/** Change request / Question, the chosen one in view.kind. */
+function kindPicker(view, t) {
+  const kind = (k) => div().id(`kind-${k}`).h(24).px(9).flex().items_center().rounded(6).cursor_pointer().text_size(12)
+    .when(view.kind === k, (e) => e.bg(t.accent + "40").text_color(t.foreground).font_semibold())
+    .when(view.kind !== k, (e) => e.text_color(t.muted).hover((st) => st.bg(t.hover)))
+    .on_click((_e, cx) => { view.kind = k; cx.notify(); }).child(KINDS[k]);
+  return h_flex().gap(6).items_center().child(kind("change")).child(kind("question"));
+}
+
 class Part extends View {
   init(p) { this.p = p; }
   update(p) { this.p = p; }
@@ -120,12 +129,34 @@ export class Chunk extends Part {
   }
 }
 
-/** One comment with its replies, Reply, and Resolve or Reopen. */
+/** One comment with its replies, Reply, Edit (while open), and Resolve or Reopen. */
 export class Thread extends Part {
   init(p) {
     super.init(p);
     this.draft = draftState(this, "Your reply", 3, (cx) => this.send(cx));
     this.replying = false;
+    // Editing the comment: its own box, holding the comment as written, and its kind.
+    this.editor = { empty: false };
+    this.editDraft = draftState(this.editor, "Your comment", 4, (cx) => this.saveEdit(cx));
+    this.editing = false;
+  }
+
+  startEdit(c, cx) {
+    const o = this.owner;
+    if (o.blocked()) return o.say(o.blocked());
+    this.editing = true; this.replying = false; this.kind = c.kind;
+    this.editDraft.set_value(c.comment); this.editor.empty = !c.comment.trim();
+    cx.notify();
+    cx.timer.after(60, () => this.editDraft.focus());
+  }
+
+  stopEdit(cx) { this.editing = false; this.editDraft.blur(); cx.notify(); }
+
+  saveEdit(cx) {
+    const text = this.editDraft.value().trim(), c = this.owner?.threads.get(this.p.id);
+    if (!text || !c) return;
+    if (text === c.comment.trim() && this.kind === c.kind) return this.stopEdit(cx);
+    this.owner.act(["edit", String(c.id), "--kind", this.kind, text], cx, () => { this.editing = false; });
   }
 
   send(cx) {
@@ -156,7 +187,15 @@ export class Thread extends Part {
         .when(Boolean(c.note), (e) => e.child(div().text_color(t.ansi3).child(c.note))
           .child(div().px(8).py(4).rounded(4).bg(t.surface).font_family(mono()).text_color(t.muted)
             .child(TextView.markdown("code", plainMd(c.code.split("\n").slice(0, 4).join("\n"))).selectable(true))))
-        .child(div().w_full().child(text("comment", c.comment)))
+        .child(this.editing
+          ? v_flex().gap(6).flex_none()
+            .on_key_down((e, cx) => { if (e.key !== "escape") return; cx.stop_propagation(); this.stopEdit(cx); })
+            .child(kindPicker(this, t))
+            .child(field(Textarea.new(this.editDraft)))
+            .child(h_flex().h(32).gap(8).items_center()
+              .child(button("save-edit", o.busy ? "Saving…" : "Save", t, (_e, cx) => this.saveEdit(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.editor.empty || o.busy }))
+              .child(button("cancel-edit", "Cancel", t, (_e, cx) => this.stopEdit(cx), { tip: "Esc" })))
+          : div().w_full().child(text("comment", c.comment)))
         .children(c.replies.map((r, i) => v_flex().pt(6).flex_none()
           .child(div().font_semibold().text_color(r.by === "Claude" ? t.accent : t.foreground).child(`${r.by}:`))
           .child(div().w_full().child(text(`reply-${i}`, r.text)))))
@@ -173,9 +212,10 @@ export class Thread extends Part {
           : h_flex().pt(6).h(32).flex_none().gap(8).items_center()
             .child(button("reply", "Reply", t, (_e, cx) => {
               if (o.blocked()) return o.say(o.blocked());
-              this.replying = true; cx.notify();
+              this.replying = true; this.editing = false; cx.notify();
               cx.timer.after(60, () => this.draft.focus());
             }))
+            .when(c.status === "open" && !this.editing, (e) => e.child(button("edit", "Edit", t, (_e, cx) => this.startEdit(c, cx))))
             .child(c.status === "open"
               ? button("resolve", "Resolve", t, (_e, cx) => o.act(["status", String(c.id), "resolved"], cx), { color: t.ansi2 })
               : button("reopen", "Reopen", t, (_e, cx) => o.act(["status", String(c.id), "open"], cx), { color: t.ansi3 }))));
@@ -200,10 +240,6 @@ export class Composer extends Part {
     const o = this.owner, s = o?.sel;
     if (!s) return div();
     const t = theme(), m = o.m, lines = s.first === s.last ? `line ${s.first}` : `lines ${s.first}–${s.last}`;
-    const kind = (k) => div().id(`kind-${k}`).h(24).px(9).flex().items_center().rounded(6).cursor_pointer().text_size(12)
-      .when(this.kind === k, (e) => e.bg(t.accent + "40").text_color(t.foreground).font_semibold())
-      .when(this.kind !== k, (e) => e.text_color(t.muted).hover((st) => st.bg(t.hover)))
-      .on_click((_e, cx) => { this.kind = k; cx.notify(); }).child(KINDS[k]);
     return div().id("composer").w_full().min_w(o.width).flex_none().py(6).pl(m.gutters).pr(20).text_size(Math.max(11, m.size - 2))
       .on_size_change((sz) => o.heights.set(this.p.key, sz.height / zoom()))
       .child(v_flex().w(m.card).rounded(8).border_1().border_color(t.accent).bg(t.popover).px(12).py(10).gap(6)
@@ -214,7 +250,7 @@ export class Composer extends Part {
         })
         .child(h_flex().h(24).flex_none().gap(6).items_center()
           .child(div().font_semibold().child(`Comment on ${lines}${s.side === "old" ? " (removed)" : ""}`))
-          .child(div().flex_1()).child(kind("change")).child(kind("question")))
+          .child(div().flex_1()).child(kindPicker(this, t)))
         .child(field(Textarea.new(this.draft)))
         .child(h_flex().h(32).flex_none().gap(8).items_center()
           .child(button("save", o.busy ? "Saving…" : "Save", t, (_e, cx) => this.save(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.empty || o.busy }))

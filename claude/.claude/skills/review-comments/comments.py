@@ -11,6 +11,7 @@ command works on the branch checked out there. Paths are relative to the repo to
                                                      new open entry; lines: 12 or 12-15
   comments.py reply <id> <status> <text> [--by NAME] add a reply (default by Claude), set the status
   comments.py status <id> <status>                   set the status only
+  comments.py edit <id> [--kind K] <text>            replace an open entry's comment (not its replies)
 """
 import argparse
 import json
@@ -249,6 +250,37 @@ def cmd_status(entry_id, status):
     print(f"#{entry_id} is now {status}.")
 
 
+def cmd_edit(entry_id, kind, text):
+    text = text.strip()
+    if not text:
+        fail("The comment is empty.")
+    if kind and kind not in KINDS:
+        fail(f"Kind must be one of {', '.join(KINDS)}, not {kind!r}.")
+    branch = current_branch()
+    path, lines = existing_lines()
+    m, start, end = own_entry(lines, entry_id, branch)
+    if m["status"] != "open":
+        fail(f"#{entry_id} is {m['status']}: only open comments can be edited.")
+    # The comment runs from after the quoted code to the first reply (or the entry's end)
+    i = start + 1
+    while i < end and not lines[i].strip():
+        i += 1
+    if i < end and lines[i].startswith("```"):
+        i += 1
+        while i < end and not lines[i].startswith("```"):
+            i += 1
+        i += 1
+    j = i
+    while j < end and not REPLY.match(lines[j]):
+        j += 1
+    header = lines[start]
+    if kind:
+        header = header[: m.start("kind")] + kind + header[m.end("kind"):]
+    lines = lines[:start] + [header] + lines[start + 1:i] + ["", *text.split("\n"), ""] + lines[j:]
+    write_lines(path, lines)
+    print(f"#{entry_id} is edited.")
+
+
 def parser():
     p = argparse.ArgumentParser(prog="comments.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
@@ -268,6 +300,10 @@ def parser():
     s = sub.add_parser("status")
     s.add_argument("id")
     s.add_argument("status")
+    s = sub.add_parser("edit")
+    s.add_argument("id")
+    s.add_argument("--kind")
+    s.add_argument("text")
     return p
 
 
@@ -280,6 +316,8 @@ def main():
             cmd_add(args.kind, args.path, args.lines, args.commit, args.text)
         elif args.command == "reply":
             cmd_reply(args.id.lstrip("#"), args.status, args.text, args.by)
+        elif args.command == "edit":
+            cmd_edit(args.id.lstrip("#"), args.kind, args.text)
         else:
             cmd_status(args.id.lstrip("#"), args.status)
     except Failure as e:
