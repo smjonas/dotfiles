@@ -237,6 +237,11 @@ export default class Review extends View {
       if (this.dirty) { this.rebuild(cx); cx.notify(); return; }
       // The sticky file name follows the scroll position; redraw only when the file at the top changes.
       if (++ticks % 3 || window()?.visible === false || !this.parts.length) return;
+      // A file picked in the list stays marked, though near the end it can't scroll to the top,
+      // until the view scrolls away from where the jump left it.
+      const c = this.chosen, y = this.scroll.offset().y;
+      if (c && c.offset === null && Date.now() - c.at > 200) c.offset = y;
+      else if (c && c.offset !== null && Math.abs(y - c.offset) > 2) { this.chosen = null; cx.notify(); }
       const top = this.topFile();
       if (top?.file !== this.stuck?.file || top?.sticky !== this.stuck?.sticky) cx.notify();
     });
@@ -301,7 +306,8 @@ export default class Review extends View {
   /** The commits to choose from: the branch's own since dev, or on dev itself its latest. Keeps
    *  the chosen range while its commits are still there, else chooses the default one. */
   async loadCommits() {
-    const format = ["--first-parent", `--format=%H${SEP}%P${SEP}%s${SEP}%an${SEP}%ar`];
+    // Each commit ends with \x1e: its message body may hold newlines.
+    const format = ["--first-parent", `--format=%H${SEP}%P${SEP}%s${SEP}%an${SEP}%ar${SEP}%b\x1e`];
     let scope = null;
     for (const b of BASES) {
       const since = (await git(["merge-base", "HEAD", b], this.where).catch(() => "")).trim();
@@ -312,10 +318,13 @@ export default class Review extends View {
       break;
     }
     const log = await git(["log", ...format, ...(scope ? [`--max-count=${MAX_BRANCH}`, `${scope.since}..${this.head}`] : [`--max-count=${MAX_COMMITS}`, this.head])], this.where);
-    this.commits = log.split("\n").filter(Boolean).map((l) => {
-      const [sha, parents, subject, author, when] = l.split(SEP);
-      return { sha, parent: parents.split(" ")[0] || EMPTY_TREE, subject, author, when };
+    this.commits = log.split("\x1e").map((l) => l.replace(/^\n+/, "")).filter(Boolean).map((l) => {
+      const [sha, parents, subject, author, when, body] = l.split(SEP);
+      return { sha, parent: parents.split(" ")[0] || EMPTY_TREE, subject, author, when, body: (body ?? "").trim() };
     });
+    // Commits on no remote yet: their message can still be changed.
+    const local = await git(["rev-list", `--max-count=${MAX_BRANCH}`, "HEAD", "--not", "--remotes"], this.where).catch(() => "");
+    this.unpushed = new Set(local.split("\n").filter(Boolean));
     this.scope = scope;
     const has = (sha) => this.commits.some((c) => c.sha === sha);
     if (this.pick && has(this.pick.oldest) && (!this.pick.newest || has(this.pick.newest))) return;
@@ -336,6 +345,15 @@ export default class Review extends View {
   sinceSent() {
     const sha = this.rounds[this.targetKey()];
     return sha ? Math.max(0, this.commits.findIndex((c) => c.sha === sha)) : 0;
+  }
+
+  /** Edits an unpushed commit's message in Neovim, in a new tab: the latest by amending only its
+   *  message, an older one by a rebase that rewords it (the first commit of its to-do list),
+   *  stashing uncommitted changes meanwhile. */
+  reword(c) {
+    const script = c.sha === this.head ? "git commit --amend --only"
+      : `GIT_SEQUENCE_EDITOR="sed -i '1s/^pick/reword/'" git rebase -i --autostash ${c.sha}^`;
+    run("terminal.open", { argv: ["sh", "-c", `GIT_EDITOR=nvim ${script}`], folder: this.where.cwd, place: "tab" });
   }
 
   /** The chosen commits' indexes in this.commits: [newest, oldest], or null. */
@@ -673,8 +691,9 @@ export default class Review extends View {
   /** Puts the next (by 1) or previous (by -1) file's name at the top. */
   stepFile(by, cx) {
     if (!this.files.length) return;
-    const at = this.files.indexOf(this.stuck?.file ?? this.topFile()?.file);
+    const at = this.files.indexOf(this.chosen?.file ?? this.stuck?.file ?? this.topFile()?.file);
     const next = this.files[Math.max(0, Math.min(this.files.length - 1, at < 0 ? 0 : at + by))];
+    this.chosen = { file: next, offset: null, at: Date.now() };
     this.jumpTo(this.parts.findIndex((p) => p.file === next), cx);
     cx.notify();
   }
@@ -973,7 +992,7 @@ export default class Review extends View {
       .when(open > 0, (e) => e.child(badge(plural(open, "open comment"), t.ansi3)))
       .child(div().flex_1())
       .child(this.smallIcon(`comment-${sticky ? "stuck" : f.row}`, "comment-plus", t, "Comment on the whole file", (_e, cx) => { cx.stop_propagation(); this.commentOn(f.path); }))
-      .when(f.status !== "D", (e) => e.child(this.smallIcon(`nvim-${sticky ? "stuck" : f.row}`, "external-link", t, "Open in Neovim (o)", (_e, cx) => {
+      .when(f.status !== "D", (e) => e.child(this.smallIcon(`nvim-${sticky ? "stuck" : f.row}`, "file-pen", t, "Open in Neovim (o)", (_e, cx) => {
         cx.stop_propagation();
         this.openInEditor(f.path, this.base.find((r) => r.file === f && (r.kind === "+" || r.kind === " "))?.new ?? 1, this.view.b);
       })));
@@ -1040,11 +1059,16 @@ export default class Review extends View {
           .child(div().truncate().child(c.subject))
           .child(h_flex().gap(6).text_size(11).child(div().flex_none().text_color(t.accent).child(short(c.sha)))
             .when(i < made, (e) => e.child(badge("new", t.accent)))
-            .child(div().truncate().text_color(t.muted).child(`${c.author} · ${c.when}`))))));
+            .child(div().truncate().text_color(t.muted).child(`${c.author} · ${c.when}`))),
+        ...(this.unpushed?.has(c.sha) ? [this.smallIcon(`reword-${c.sha}`, "pencil", t, "Edit the commit message (not pushed yet)", (_e, cx) => { cx.stop_propagation(); this.reword(c); })] : []))
+        .tooltip(c.body ? `${c.subject}\n\n${c.body}` : c.subject)));
     const files = v_flex().gap(1).children(this.files.map((f) => {
       const parts = f.path.split("/"), name = parts.pop();
       const count = this.comments.filter((c) => c.path === f.path && c.status === "open").length;
-      return this.sideRow(`f-${f.path}`, this.stuck?.file === f, t, (_e, cx) => { this.jumpTo(this.parts.findIndex((p) => p.file === f), cx); cx.notify(); },
+      return this.sideRow(`f-${f.path}`, (this.chosen?.file ?? this.stuck?.file) === f, t, (_e, cx) => {
+        this.chosen = { file: f, offset: null, at: Date.now() };
+        this.jumpTo(this.parts.findIndex((p) => p.file === f), cx); cx.notify();
+      },
         div().w(12).flex_none().text_size(11).font_semibold().text_color(fileColor(t, f.status)).child(f.status),
         v_flex().flex_1().min_w(0).child(div().truncate().child(name))
           .when(parts.length > 0, (e) => e.child(div().truncate().text_size(11).text_color(t.muted).child(parts.join("/")))),
@@ -1101,7 +1125,9 @@ export default class Review extends View {
         .when(fresh > 0, (e) => e.child(div().id("unread").h(28).px(10).flex().items_center().rounded(6).cursor_pointer().text_size(12).font_semibold()
           .bg(t.accent + "33").text_color(t.accent).hover((b) => b.bg(t.accent + "4d")).tooltip("Go to the next comment with new replies")
           .on_click((_e, cx) => this.nextUnread(cx)).child(plural(fresh, "new reply", "new replies"))))
-        .when(Boolean(this.sent), (e) => e.child(h_flex().h(28).px(10).gap(6).items_center().rounded(6).border_1().border_color(t.working).text_size(12).text_color(t.working)
+        .when(Boolean(this.sent), (e) => e.child(h_flex().id("working").h(28).px(10).gap(6).items_center().rounded(6).border_1().border_color(t.working).text_size(12).text_color(t.working)
+          .cursor_pointer().hover((b) => b.bg(t.working + "22")).tooltip("Go to the Claude session")
+          .on_click(() => { if (worker) run("pane.focus", { pane: worker.pane }); })
           .child(div().w(8).h(8).rounded(4).bg(t.working))
           .child(`Claude is working on the comments${worker ? ` · ${tabLabel(worker)}` : ""}`)))
         .when(!this.sent && (open > 0 || Boolean(this.waiting)), (e) => e.child(div().id("send").on_mouse_down("left", (_e, cx) => cx.stop_propagation()).h(28).px(12).flex().items_center().gap(6).rounded(6).cursor_pointer().text_size(12).font_semibold()
