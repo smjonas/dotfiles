@@ -50,6 +50,7 @@ vim.api.nvim_create_autocmd("BufReadPost", {
 require("utils")
 require("options")
 require("lazyinit")
+require("claude_review").setup()
 
 local function reload_dev_modules()
   for _, plugin in ipairs {
