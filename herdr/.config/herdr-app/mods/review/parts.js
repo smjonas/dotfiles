@@ -2,7 +2,7 @@
 // comment thread, and the box to write a new comment. Typing in a box then redraws that box only,
 // not the whole diff. They draw from their review tab's data (OWNERS) and call its methods; the
 // tab tells a piece to redraw by giving it new props (a higher `v`).
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Textarea, TextareaState, TextView } from "gpui-base";
 import { settings, theme } from "herdr";
 import { KINDS } from "./comments.js";
@@ -25,6 +25,13 @@ export function button(id, label, t, on_click, { solid = false, color = null, ti
     .when(!disabled && !solid, (e) => e.cursor_pointer().border_1().border_color(t.border).text_color(color ?? t.foreground).hover((s) => s.bg(t.hover)))
     .when(Boolean(tip), (e) => e.tooltip(tip))
     .when(!disabled, (e) => e.on_click(on_click)).child(label);
+}
+
+/** A small icon button, as on a GitLab comment: pencil, trash. */
+function iconButton(id, name, t, tip, on_click) {
+  return div().id(id).w(24).h(24).flex().items_center().justify_center().rounded(6).cursor_pointer()
+    .hover((s) => s.bg(t.hover)).tooltip(tip).on_click(on_click)
+    .child(svg(`mods/review/${name}.svg`).size(14).text_color(t.muted));
 }
 
 /** A text box's state that redraws its view when it turns empty or not (for the Save button),
@@ -129,7 +136,7 @@ export class Chunk extends Part {
   }
 }
 
-/** One comment with its replies, Reply, Edit (while open), and Resolve or Reopen. */
+/** One comment with its replies, Reply, Resolve or Reopen; Edit (while open) and Delete at its top right. */
 export class Thread extends Part {
   init(p) {
     super.init(p);
@@ -183,7 +190,16 @@ export class Thread extends Part {
           .child(div().font_semibold().child(`#${c.id}`))
           .child(badge(KINDS[c.kind] ?? c.kind, c.kind === "change" ? t.ansi5 : t.ansi6))
           .child(badge(c.status, color))
-          .child(div().text_size(11).text_color(t.muted).child(lines)))
+          .child(div().text_size(11).text_color(t.muted).child(lines))
+          .child(div().flex_1())
+          .when(this.deleting, (e) => e.child(div().text_size(11).text_color(t.muted).child(`Delete #${c.id} and its replies?`))
+            .child(button("delete-yes", "Delete", t, (_e, cx) => { this.deleting = false; o.act(["delete", String(c.id)], cx); }, { color: t.ansi1 }))
+            .child(button("delete-no", "Cancel", t, (_e, cx) => { this.deleting = false; cx.notify(); })))
+          .when(!this.deleting && c.status === "open" && !this.editing, (e) => e.child(iconButton("edit", "pencil", t, "Edit", (_e, cx) => this.startEdit(c, cx))))
+          .when(!this.deleting, (e) => e.child(iconButton("delete", "trash", t, "Delete", (_e, cx) => {
+            if (o.blocked()) return o.say(o.blocked());
+            this.deleting = true; cx.notify();
+          }))))
         .when(Boolean(c.note), (e) => e.child(div().text_color(t.ansi3).child(c.note))
           .child(div().px(8).py(4).rounded(4).bg(t.surface).font_family(mono()).text_color(t.muted)
             .child(TextView.markdown("code", plainMd(c.code.split("\n").slice(0, 4).join("\n"))).selectable(true))))
@@ -215,7 +231,6 @@ export class Thread extends Part {
               this.replying = true; this.editing = false; cx.notify();
               cx.timer.after(60, () => this.draft.focus());
             }))
-            .when(c.status === "open" && !this.editing, (e) => e.child(button("edit", "Edit", t, (_e, cx) => this.startEdit(c, cx))))
             .child(c.status === "open"
               ? button("resolve", "Resolve", t, (_e, cx) => o.act(["status", String(c.id), "resolved"], cx), { color: t.ansi2 })
               : button("reopen", "Reopen", t, (_e, cx) => o.act(["status", String(c.id), "open"], cx), { color: t.ansi3 }))));

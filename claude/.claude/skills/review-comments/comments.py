@@ -12,6 +12,7 @@ command works on the branch checked out there. Paths are relative to the repo to
   comments.py reply <id> <status> <text> [--by NAME] add a reply (default by Claude), set the status
   comments.py status <id> <status>                   set the status only
   comments.py edit <id> [--kind K] <text>            replace an open entry's comment (not its replies)
+  comments.py delete <id>                            remove an entry with its replies
 """
 import argparse
 import json
@@ -281,6 +282,16 @@ def cmd_edit(entry_id, kind, text):
     print(f"#{entry_id} is edited.")
 
 
+def cmd_delete(entry_id):
+    branch = current_branch()
+    path, lines = existing_lines()
+    _, start, end = own_entry(lines, entry_id, branch)
+    while start > 0 and not lines[start - 1].strip():
+        start -= 1
+    write_lines(path, lines[:start] + ([""] + lines[end:] if end < len(lines) else [""]))
+    print(f"#{entry_id} is deleted.")
+
+
 def parser():
     p = argparse.ArgumentParser(prog="comments.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
@@ -300,6 +311,8 @@ def parser():
     s = sub.add_parser("status")
     s.add_argument("id")
     s.add_argument("status")
+    s = sub.add_parser("delete")
+    s.add_argument("id")
     s = sub.add_parser("edit")
     s.add_argument("id")
     s.add_argument("--kind")
@@ -316,6 +329,8 @@ def main():
             cmd_add(args.kind, args.path, args.lines, args.commit, args.text)
         elif args.command == "reply":
             cmd_reply(args.id.lstrip("#"), args.status, args.text, args.by)
+        elif args.command == "delete":
+            cmd_delete(args.id.lstrip("#"))
         elif args.command == "edit":
             cmd_edit(args.id.lstrip("#"), args.kind, args.text)
         else:
