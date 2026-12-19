@@ -1,62 +1,23 @@
--- Send review comments and questions about the selected code to a Claude Code
--- session running in herdr, via `hc send` (works for the containerised `cc` too).
+-- Review comments and questions about the selected code, saved to
+-- .review/comments.md at the top of the repo (or worktree). The folder ignores
+-- itself. Claude works through the open entries with /review and replies there.
 local M = {}
 
-local hc = vim.fn.exepath("hc") ~= "" and "hc" or vim.fn.expand("~/.local/bin/hc")
+local FILE = ".review/comments.md"
+local HEADER = [[
+# Review comments
 
--- The herdr terminal (e.g. "t112") comments go to, with its cwd for relative paths
-local target = nil
+Written in Neovim (<leader>xc / <leader>xq), processed by Claude with /review.
+Each entry is `open` until Claude sets it to `resolved` (change made) or `answered` (question).
+]]
 
-local function claude_terminals()
-  local res = vim.system({ hc, "ls", "--json" }, { text = true }):wait()
-  if res.code ~= 0 then
-    vim.notify("hc ls failed: " .. (res.stderr or ""), vim.log.levels.ERROR)
-    return {}
-  end
-  local ok, data = pcall(vim.json.decode, res.stdout)
-  if not ok then
-    return {}
-  end
-  return vim.tbl_filter(function(t)
-    return t.agent == "claude-code" and t.state == "live"
-  end, data.terminals or {})
+local function git_toplevel(dir)
+  local res = vim.system({ "git", "-C", dir, "rev-parse", "--show-toplevel" }, { text = true }):wait()
+  return res.code == 0 and vim.trim(res.stdout) or nil
 end
 
-local function pick_target(on_pick)
-  local terminals = claude_terminals()
-  if #terminals == 0 then
-    vim.notify("No live Claude session in herdr", vim.log.levels.WARN)
-    return
-  end
-  vim.ui.select(terminals, {
-    prompt = "Send review comments to",
-    format_item = function(t)
-      return string.format("%-20s %-8s %s", t.where, t.status or "", vim.fn.fnamemodify(t.cwd, ":~"))
-    end,
-  }, function(choice)
-    if choice then
-      target = choice
-      if on_pick then
-        on_pick()
-      end
-    end
-  end)
-end
-
-local function with_target(fn)
-  if target then
-    for _, t in ipairs(claude_terminals()) do
-      if t.address == target.address then
-        target = t
-        return fn()
-      end
-    end
-  end
-  pick_target(fn)
-end
-
--- The file and commit the current window shows: diffview and fugitive windows can
--- show a file at some commit (also in worktrees), others the working tree
+-- The repo, file and commit the current window shows: diffview and fugitive
+-- windows can show a file at some commit (also in worktrees), others the working tree
 local function location(bufnr)
   local ok, lib = pcall(require, "diffview.lib")
   local view = ok and lib.get_current_view()
@@ -66,23 +27,26 @@ local function location(bufnr)
       if w.id == win and w.file then
         local rev = w.file.rev
         local commit = rev and rev.type == 2 and rev.commit or nil -- RevType.COMMIT
-        return w.file.absolute_path, commit and commit:sub(1, 10)
+        return w.file.adapter.ctx.toplevel, w.file.path, commit and commit:sub(1, 10)
       end
     end
   end
   local name = vim.api.nvim_buf_get_name(bufnr)
+  local commit = nil
   if name:match("^fugitive://") then
-    local commit = (vim.fn.FugitiveParse(name)[1] or ""):match("^(%x+):")
-    return vim.fn.FugitiveReal(name), commit and commit:sub(1, 10)
+    commit = (vim.fn.FugitiveParse(name)[1] or ""):match("^(%x+):")
+    name = vim.fn.FugitiveReal(name)
   end
-  return name, nil
+  local root = git_toplevel(vim.fn.fnamemodify(name, ":h"))
+  if not root then
+    return nil
+  end
+  return root, name:sub(#root + 2), commit and commit:sub(1, 10)
 end
 
-local function relative(path, cwd)
-  if cwd and path:sub(1, #cwd + 1) == cwd .. "/" then
-    return path:sub(#cwd + 2)
-  end
-  return path
+local function review_root()
+  local root = location(vim.api.nvim_get_current_buf())
+  return root or git_toplevel(vim.fn.getcwd())
 end
 
 local function selected_range()
@@ -96,35 +60,54 @@ local function selected_range()
   return l, l
 end
 
-local function build_message(kind, text, ctx)
-  local path = relative(ctx.path, target.cwd)
-  local lines = ctx.first == ctx.last and tostring(ctx.first) or (ctx.first .. "-" .. ctx.last)
-  local header = kind == "question" and "Review question (answer only, don't change code yet)"
-    or "Review comment (please address)"
-  local at = ctx.rev and (" (as of commit " .. ctx.rev .. ")") or ""
-  return table.concat({
-    string.format("%s on %s:%s%s:", header, path, lines, at),
-    "```" .. ctx.ft,
-    table.concat(ctx.code, "\n"),
-    "```",
-    text,
-  }, "\n")
+-- Creates .review/ (ignoring itself) and the comments file if needed
+local function ensure_file(root)
+  local dir = root .. "/.review"
+  vim.fn.mkdir(dir, "p")
+  if vim.fn.filereadable(dir .. "/.gitignore") == 0 then
+    vim.fn.writefile({ "*" }, dir .. "/.gitignore")
+  end
+  local path = root .. "/" .. FILE
+  if vim.fn.filereadable(path) == 0 then
+    vim.fn.writefile(vim.split(vim.trim(HEADER), "\n"), path)
+  end
+  return path
 end
 
-local function send(message)
-  vim.system({ hc, "send", target.address, message }, { text = true }, function(res)
-    vim.schedule(function()
-      if res.code == 0 then
-        vim.notify("Sent to Claude (" .. target.where .. ")")
-      else
-        vim.notify("hc send failed: " .. (res.stderr or res.stdout or ""), vim.log.levels.ERROR)
-      end
-    end)
-  end)
+local function next_id(lines)
+  local max = 0
+  for _, line in ipairs(lines) do
+    local id = tonumber(line:match("^## #(%d+) "))
+    if id and id > max then
+      max = id
+    end
+  end
+  return max + 1
+end
+
+local function save(kind, text, ctx)
+  local path = ensure_file(ctx.root)
+  local existing = vim.fn.readfile(path)
+  local id = next_id(existing)
+  local lines = ctx.first == ctx.last and tostring(ctx.first) or (ctx.first .. "-" .. ctx.last)
+  local at = ctx.commit and (" @ " .. ctx.commit) or ""
+  local entry = {
+    "",
+    string.format("## #%d %s · %s:%s%s · open", id, kind, ctx.path, lines, at),
+    "",
+    "```" .. ctx.ft,
+  }
+  vim.list_extend(entry, ctx.code)
+  table.insert(entry, "```")
+  table.insert(entry, "")
+  vim.list_extend(entry, vim.split(text, "\n"))
+  vim.fn.writefile(entry, path, "a")
+  vim.cmd("checktime")
+  vim.notify(string.format("Saved %s #%d to %s", kind, id, FILE))
 end
 
 -- A small floating window to write a (multi-line) comment in.
--- <C-s> sends it, q or <Esc> in normal mode cancels.
+-- <C-s> saves it, q or <Esc> in normal mode cancels.
 local function compose(title, on_submit)
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].filetype = "markdown"
@@ -138,7 +121,7 @@ local function compose(title, on_submit)
     height = 6,
     border = "rounded",
     title = " " .. title .. " ",
-    footer = " <C-s> send · q cancel ",
+    footer = " <C-s> save · q cancel ",
     footer_pos = "right",
   })
   vim.wo[win].wrap = true
@@ -161,24 +144,44 @@ local function compose(title, on_submit)
   vim.cmd.startinsert()
 end
 
+-- kind: "change" (Claude should change the code) or "question" (only answer)
 function M.comment(kind)
   local bufnr = vim.api.nvim_get_current_buf()
   local first, last = selected_range()
-  local path, rev = location(bufnr)
+  local root, path, commit = location(bufnr)
+  if not root then
+    vim.notify("Not in a git repo", vim.log.levels.WARN)
+    return
+  end
   local ctx = {
+    root = root,
     path = path,
-    rev = rev,
+    commit = commit,
     first = first,
     last = last,
     ft = vim.bo[bufnr].filetype,
     code = vim.api.nvim_buf_get_lines(bufnr, first - 1, last, false),
   }
-  with_target(function()
-    local title = (kind == "question" and "Question" or "Comment") .. " → " .. target.where
-    compose(title, function(text)
-      send(build_message(kind, text, ctx))
-    end)
+  local title = (kind == "question" and "Question" or "Change request") .. " · " .. vim.fn.fnamemodify(path, ":t")
+  compose(title, function(text)
+    save(kind, text, ctx)
   end)
+end
+
+-- Opens the comments file of the current repo, in a new tab when in diffview
+function M.open_comments()
+  local root = review_root()
+  if not root then
+    vim.notify("Not in a git repo", vim.log.levels.WARN)
+    return
+  end
+  local path = ensure_file(root)
+  local ok, lib = pcall(require, "diffview.lib")
+  if ok and lib.get_current_view() then
+    vim.cmd.tabedit(vim.fn.fnameescape(path))
+  else
+    vim.cmd.split(vim.fn.fnameescape(path))
+  end
 end
 
 -- Lists the last <count> commits in diffview, each with its own diff
@@ -228,13 +231,11 @@ function M.setup()
   local map = vim.keymap.set
   map({ "n", "x" }, "<leader>xc", function()
     M.comment("change")
-  end, { desc = "claude: review [c]omment on selection" })
+  end, { desc = "review: request a [c]hange to the selection" })
   map({ "n", "x" }, "<leader>xq", function()
     M.comment("question")
-  end, { desc = "claude: [q]uestion about selection" })
-  map("n", "<leader>xt", function()
-    pick_target()
-  end, { desc = "claude: pick [t]arget session" })
+  end, { desc = "review: ask a [q]uestion about the selection" })
+  map("n", "<leader>xo", M.open_comments, { desc = "review: [o]pen comments file" })
   map("n", "<leader>gv", M.history_last_commits, { desc = "[g]it diff[v]iew of last [count] commits, one by one" })
   map("n", "<leader>gV", M.diff_last_commits, { desc = "[g]it diff[V]iew of last [count] commits, combined" })
   map("n", "<leader>gm", M.diff_branch, { desc = "[g]it diffview of branch since [m]erge-base" })
