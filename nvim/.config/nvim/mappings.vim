@@ -150,10 +150,14 @@ map("n", KB["quickfix.prev"], "<cmd>cprev<cr>")
 map("n", KB["quickfix.next"], "<cmd>cnext<cr>")
 
 -- Moving between windows (from Ben Frain's talk at NeovimConf 2022)
+-- In diffview, 1-3 go to the file panel, the old side and the new side instead
 for i = 1, 6 do
-  local lhs = "<leader>" .. i
-  local rhs = i .. "<c-w>w"
-  map("n", lhs, rhs, { desc = "Move to window " .. i })
+  map("n", "<leader>" .. i, function()
+    if i <= 3 and require("claude_review").focus_diffview_window(i) then
+      return
+    end
+    vim.cmd(i .. "wincmd w")
+  end, { desc = "Move to window " .. i })
 end
 EOF
 

@@ -191,6 +191,27 @@ function M.diff_branch()
   vim.notify("No origin/dev, origin/main or origin/master to compare with", vim.log.levels.WARN)
 end
 
+-- In diffview, focuses the file panel (1), the old side (2) or the new side (3)
+-- if it's open. Returns false outside diffview.
+function M.focus_diffview_window(i)
+  local ok, lib = pcall(require, "diffview.lib")
+  local view = ok and lib.get_current_view()
+  if not view then
+    return false
+  end
+  if i == 1 then
+    if view.panel and view.panel:is_open() then
+      view.panel:focus()
+    end
+  else
+    local win = view.cur_layout and view.cur_layout[i == 2 and "a" or "b"]
+    if win and win:is_valid() then
+      win:focus()
+    end
+  end
+  return true
+end
+
 function M.setup()
   local map = vim.keymap.set
   map({ "n", "x" }, "<leader>xc", function()
