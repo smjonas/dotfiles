@@ -106,12 +106,16 @@ local function save(kind, text, ctx)
   vim.notify(string.format("Saved %s #%d to %s", kind, id, FILE))
 end
 
--- A small floating window to write a (multi-line) comment in.
--- <C-s> saves it, q or <Esc> in normal mode cancels.
+-- A floating window to write a (multi-line) comment in, like fugitive's commit
+-- message buffer: :w keeps the text, closing the buffer then saves the comment.
+-- Closing without writing (:q!) or with an empty buffer saves nothing.
 local function compose(title, on_submit)
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].filetype = "markdown"
+  local buf = vim.api.nvim_create_buf(false, false)
+  vim.api.nvim_buf_set_name(buf, "review-comment://" .. buf)
+  vim.bo[buf].buftype = "acwrite"
   vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "markdown"
   local width = math.min(90, math.floor(vim.o.columns * 0.7))
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "cursor",
@@ -121,26 +125,30 @@ local function compose(title, on_submit)
     height = 6,
     border = "rounded",
     title = " " .. title .. " ",
-    footer = " <C-s> save · q cancel ",
+    footer = " :wq save · :q! cancel ",
     footer_pos = "right",
   })
   vim.wo[win].wrap = true
-  local function close()
-    if vim.api.nvim_win_is_valid(win) then
-      vim.api.nvim_win_close(win, true)
-    end
-    vim.cmd.stopinsert()
-  end
-  local function submit()
-    local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
-    close()
-    if text ~= "" then
-      on_submit(text)
-    end
-  end
-  vim.keymap.set({ "n", "i" }, "<C-s>", submit, { buffer = buf })
-  vim.keymap.set("n", "q", close, { buffer = buf })
-  vim.keymap.set("n", "<Esc>", close, { buffer = buf })
+
+  local written = nil
+  vim.api.nvim_create_autocmd("BufWriteCmd", {
+    buffer = buf,
+    callback = function()
+      written = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
+      vim.bo[buf].modified = false
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer = buf,
+    once = true,
+    callback = function()
+      if written and written ~= "" then
+        vim.schedule(function()
+          on_submit(written)
+        end)
+      end
+    end,
+  })
   vim.cmd.startinsert()
 end
 
