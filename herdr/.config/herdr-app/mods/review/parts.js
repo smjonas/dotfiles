@@ -18,11 +18,27 @@ export function badge(text, color) {
   return div().px(6).rounded(4).flex_none().bg(color + "33").text_color(color).text_size(11).font_semibold().child(text);
 }
 
-export function button(id, label, t, on_click, { solid = false, color = null } = {}) {
-  return div().id(id).h(26).px(10).flex().items_center().flex_none().rounded(6).cursor_pointer().text_size(12)
-    .when(solid, (e) => e.bg(t.solid).text_color(t.solid_foreground))
-    .when(!solid, (e) => e.border_1().border_color(t.border).text_color(color ?? t.foreground).hover((s) => s.bg(t.hover)))
-    .on_click(on_click).child(label);
+export function button(id, label, t, on_click, { solid = false, color = null, tip = null, disabled = false } = {}) {
+  return div().id(id).h(26).px(10).flex().items_center().flex_none().rounded(6).text_size(12)
+    .when(disabled, (e) => e.bg(t.hover).text_color(t.dim))
+    .when(!disabled && solid, (e) => e.cursor_pointer().bg(t.solid).text_color(t.solid_foreground))
+    .when(!disabled && !solid, (e) => e.cursor_pointer().border_1().border_color(t.border).text_color(color ?? t.foreground).hover((s) => s.bg(t.hover)))
+    .when(Boolean(tip), (e) => e.tooltip(tip))
+    .when(!disabled, (e) => e.on_click(on_click)).child(label);
+}
+
+/** A text box's state that redraws its view when it turns empty or not (for the Save button),
+ *  and saves on Ctrl+Enter: the textarea takes Enter itself, so a key handler around it never
+ *  sees it; it reports Ctrl/Cmd+Enter as "submit". */
+function draftState(view, placeholder, rows, submit) {
+  const state = TextareaState.new({ placeholder, rows });
+  view.empty = true;
+  state.on("change", (_e, cx) => {
+    const empty = !state.value().trim();
+    if (empty !== view.empty) { view.empty = empty; cx.notify(); }
+  });
+  state.on("submit", (_e, cx) => submit(cx));
+  return state;
 }
 
 const zoom = () => settings().zoom ?? 1;
@@ -81,11 +97,19 @@ export class Chunk extends Part {
       .on_selection_change((sel) => { o.copied = sel?.text ?? null; });
     for (const [a, b, current] of marks) code = code.highlight_range(a, b, current ? t.ansi3 + "cc" : t.ansi3 + "55");
     return v_flex().id("chunk").relative().w_full().min_w(o.width).font_family(mono())
-      .on_mouse_down("left", (e, cx) => {
+      // Press on line numbers and drag over more, as in GitLab; the box opens on release (the tab's
+      // window-wide mouse-up). Shift extends the open selection. The tab's timer redraws.
+      .on_mouse_down("left", (e) => {
         const x = (e.local_position?.x ?? Infinity) / zoom(), y = (e.local_position?.y ?? -1) / zoom();
         if (x > m.gutters || y < 0) return;
         const k = part.start + Math.floor(y / m.row);
-        if (k < part.end) o.pick(k, e.modifiers.shift); // the tab's timer redraws
+        if (k < part.end) o.dragStart(k, e.modifiers.shift);
+      })
+      .on_mouse_move((e) => {
+        if (!o.drag) return;
+        if (e.pressed_button !== "left") return o.dragEnd();
+        const k = part.start + Math.floor((e.local_position?.y ?? -1) / zoom() / m.row);
+        if (k >= part.start && k < part.end) o.dragMove(k);
       })
       .children(rows)
       .when(lines.length > 0, (e) => e.child(div().absolute().top((from - part.start) * m.row).left(m.gutters + 18)
@@ -100,7 +124,7 @@ export class Chunk extends Part {
 export class Thread extends Part {
   init(p) {
     super.init(p);
-    this.draft = TextareaState.new({ placeholder: "Your reply", rows: 3 });
+    this.draft = draftState(this, "Your reply", 3, (cx) => this.send(cx));
     this.replying = false;
   }
 
@@ -108,7 +132,7 @@ export class Thread extends Part {
     const text = this.draft.value().trim(), c = this.owner?.threads.get(this.p.id);
     if (!text || !c) return;
     this.owner.act(["reply", String(c.id), "open", text, "--by", this.owner.me ?? "Reviewer"], cx, () => {
-      this.replying = false; this.draft.set_value("");
+      this.replying = false; this.draft.set_value(""); this.empty = true;
     });
   }
 
@@ -139,15 +163,13 @@ export class Thread extends Part {
         .child(this.replying
           ? v_flex().pt(8).gap(6).flex_none()
             .child(field(Textarea.new(this.draft)).on_key_down((e, cx) => {
-              if (e.key === "escape") { this.replying = false; this.draft.blur(); }
-              else if (e.key === "enter" && (e.modifiers.control || e.modifiers.platform)) this.send(cx);
-              else return;
+              if (e.key !== "escape") return;
+              this.replying = false; this.draft.blur();
               cx.stop_propagation(); cx.notify();
             }))
             .child(h_flex().h(32).gap(8).items_center()
-              .child(button("send", o.busy ? "Saving…" : "Reply", t, (_e, cx) => this.send(cx), { solid: true }))
-              .child(button("cancel", "Cancel", t, (_e, cx) => { this.replying = false; this.draft.blur(); cx.notify(); }))
-              .child(div().text_size(11).text_color(t.muted).child("Ctrl+Enter replies · Esc cancels")))
+              .child(button("send", o.busy ? "Saving…" : "Reply", t, (_e, cx) => this.send(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.empty || o.busy }))
+              .child(button("cancel", "Cancel", t, (_e, cx) => { this.replying = false; this.draft.blur(); cx.notify(); }, { tip: "Esc" })))
           : h_flex().pt(6).h(32).flex_none().gap(8).items_center()
             .child(button("reply", "Reply", t, (_e, cx) => {
               if (o.blocked()) return o.say(o.blocked());
@@ -164,14 +186,14 @@ export class Thread extends Part {
 export class Composer extends Part {
   init(p, cx) {
     super.init(p);
-    this.draft = TextareaState.new({ placeholder: "Your comment", rows: 4 });
+    this.draft = draftState(this, "Your comment", 4, (cx) => this.save(cx));
     this.kind = "change";
     cx.timer.after(80, () => this.draft.focus());
   }
 
   save(cx) {
     const text = this.draft.value().trim();
-    if (text) this.owner?.save(text, this.kind, cx, () => this.draft.set_value(""));
+    if (text) this.owner?.save(text, this.kind, cx, () => { this.draft.set_value(""); this.empty = true; });
   }
 
   render() {
@@ -186,9 +208,8 @@ export class Composer extends Part {
       .on_size_change((sz) => o.heights.set(this.p.key, sz.height / zoom()))
       .child(v_flex().w(m.card).rounded(8).border_1().border_color(t.accent).bg(t.popover).px(12).py(10).gap(6)
         .on_key_down((e, cx) => {
-          if (e.key === "escape") { this.draft.blur(); o.cancel(); }
-          else if (e.key === "enter" && (e.modifiers.control || e.modifiers.platform)) this.save(cx);
-          else return;
+          if (e.key !== "escape") return;
+          this.draft.blur(); o.cancel();
           cx.stop_propagation();
         })
         .child(h_flex().h(24).flex_none().gap(6).items_center()
@@ -196,8 +217,7 @@ export class Composer extends Part {
           .child(div().flex_1()).child(kind("change")).child(kind("question")))
         .child(field(Textarea.new(this.draft)))
         .child(h_flex().h(32).flex_none().gap(8).items_center()
-          .child(button("save", o.busy ? "Saving…" : "Save", t, (_e, cx) => this.save(cx), { solid: true }))
-          .child(button("cancel", "Cancel", t, () => { this.draft.blur(); o.cancel(); }))
-          .child(div().text_size(11).text_color(t.muted).child("Shift-click a line number to extend · Ctrl+Enter saves · Esc cancels"))));
+          .child(button("save", o.busy ? "Saving…" : "Save", t, (_e, cx) => this.save(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.empty || o.busy }))
+          .child(button("cancel", "Cancel", t, () => { this.draft.blur(); o.cancel(); }, { tip: "Esc" }))));
   }
 }

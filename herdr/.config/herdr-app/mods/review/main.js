@@ -404,7 +404,7 @@ export default class Review extends View {
 
   /** The parts in order: { key, kind, file, start, end, folded?, id? }. */
   partList() {
-    const list = [], composerAt = this.sel ? this.anchorRow(this.sel.path, this.sel.side, this.sel.last) : -1;
+    const list = [], composerAt = this.sel && !this.sel.dragging ? this.anchorRow(this.sel.path, this.sel.side, this.sel.last) : -1;
     this.files.forEach((f, i) => {
       const end = this.files[i + 1]?.row ?? this.base.length;
       if (end - f.row > FOLD_ROWS && !this.unfolded.has(f.path)) {
@@ -574,20 +574,38 @@ export default class Review extends View {
 
   // -- Writing comments --
 
-  /** A press on a line's numbers: comment on it; with shift, extend the lines of the open box. */
-  pick(row, extend) {
+  /** A press on a line's numbers starts selecting lines (with shift: extends the selection). */
+  dragStart(row, extend) {
     const r = this.base[row];
     if (!r || !r.kind || !"+- ".includes(r.kind)) return;
     if (this.blocked()) return this.say(this.blocked());
     const side = r.kind === "-" ? "old" : "new", line = side === "old" ? r.old : r.new, path = r.file.path;
-    const before = this.sel?.path;
-    if (extend && this.sel && this.sel.path === path && this.sel.side === side) {
-      this.sel = { ...this.sel, first: Math.min(this.sel.first, line), last: Math.max(this.sel.last, line) };
-    } else {
-      this.sel = { path, side, first: line, last: line };
-    }
+    const before = this.sel?.path, same = extend && this.sel && this.sel.path === path && this.sel.side === side;
+    const anchor = same ? (line < this.sel.first ? this.sel.last : this.sel.first) : line;
+    this.drag = { path, side, anchor };
+    this.sel = { path, side, first: Math.min(anchor, line), last: Math.max(anchor, line), dragging: true };
     this.note = null;
     this.invalidate({ files: [before, path] });
+  }
+
+  /** The pointer is over diff row `row` while selecting: select from the anchor to its line. */
+  dragMove(row) {
+    const d = this.drag, r = this.base[row];
+    if (!d || r?.file?.path !== d.path) return;
+    const line = d.side === "old" ? (r.kind !== "+" ? r.old : undefined) : (r.kind !== "-" ? r.new : undefined);
+    if (line === undefined) return;
+    const first = Math.min(d.anchor, line), last = Math.max(d.anchor, line);
+    if (first === this.sel.first && last === this.sel.last) return;
+    this.sel = { ...this.sel, first, last };
+    this.invalidate({ files: [d.path] });
+  }
+
+  /** The button is released: open the comment box under the selected lines. */
+  dragEnd() {
+    if (!this.drag) return;
+    this.drag = null;
+    this.sel = { ...this.sel, dragging: false };
+    this.invalidate({ files: [this.sel.path] });
   }
 
   cancel() {
@@ -798,6 +816,7 @@ export default class Review extends View {
 
     return v_flex().id("review").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
+      .on_window_mouse_up("left", () => this.dragEnd())
       .on_mouse_down("left", (_e, cx) => { this.handle.focus(); if (this.picker) { this.picker = null; cx.notify(); } })
       .on_key_down((e, cx) => {
         const mod = e.modifiers.control || e.modifiers.platform;
