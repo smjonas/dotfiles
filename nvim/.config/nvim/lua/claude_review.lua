@@ -1,13 +1,13 @@
 -- Review comments and questions about the selected code, saved to
 -- .review/comments.md at the top of the repo (or worktree). The folder ignores
--- itself. Claude works through the open entries with /review and replies there.
+-- itself. Claude works through the open entries with /review-comments and replies there.
 local M = {}
 
 local FILE = ".review/comments.md"
 local HEADER = [[
 # Review comments
 
-Written in Neovim (<leader>xc / <leader>xq), processed by Claude with /review.
+Written in Neovim (<leader>xc / <leader>xq), processed by Claude with /review-comments.
 Each entry is `open` until Claude sets it to `resolved` (change made) or `answered` (question).
 ]]
 
