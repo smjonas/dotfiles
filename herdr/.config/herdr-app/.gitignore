@@ -16,6 +16,7 @@
 /mods/*
 !/mods/claude-usage/
 !/mods/my-agents/
+!/mods/my-menu/
 !/mods/my-spaces/
 !/mods/my-tabs/
 !/mods/review/

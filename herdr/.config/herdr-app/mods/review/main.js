@@ -29,6 +29,7 @@ async function parentOf(sha, where) {
 }
 
 const short = (sha) => sha.slice(0, 10);
+const statusColor = (t, status) => (status === "A" ? t.ansi2 : status === "D" ? t.ansi1 : t.ansi3);
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 // The diff was laid out like the Changes panel's: rows 1.8 × the font size, characters 0.64 ×.
@@ -66,13 +67,35 @@ function diffRows(text) {
   return { rows, files };
 }
 
-/** The repo the dialog is about: where the focused terminal is, else the shown tab's or space's. */
-function location() {
-  const f = focused(), space = spaces().find((s) => s.active);
-  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-  const sibling = panes().find((p) => p.tab === f?.tab && p.cwd);
-  return { cwd: pane?.cwd || f?.cwd || sibling?.cwd || space?.folder || null, on: space?.machine ?? null, space: space?.id };
+/** The repo the dialog is about: the right-clicked tab's (props { tab, space }), else where the
+ *  focused terminal is, else the shown tab's or space's folder. */
+function location(p) {
+  const f = focused();
+  const space = spaces().find((s) => (p?.space ? s.id === p.space : s.active));
+  const tab = p?.tab ?? f?.tab;
+  const pane = !p?.tab && f?.pane ? panes().find((x) => x.pane === f.pane) : null;
+  const sibling = panes().find((x) => x.tab === tab && x.cwd);
+  const own = pane?.cwd || (!p?.tab && f?.cwd);
+  return { cwd: own || sibling?.cwd || space?.folder || null, on: space?.machine ?? null, space: space?.id };
 }
+
+// A repo as it's called day to day, as in the Agents panel (my-agents): the folder right under
+// ~/Desktop/NeoCargo (so a worktree in <repo>/.claude/worktrees/<key> is its repo), else its own name.
+const REPO_NAMES = {
+  "consignment-service": "NeoBase",
+  "neomatch-service": "NeoMatch",
+  "matcher-service": "Matcher",
+  "timocom-addon": "TCC",
+  "neoup-addon": "NeoUp",
+};
+function repoName(root) {
+  const parts = root.replace(/\/+$/, "").split("/");
+  const at = parts.indexOf("NeoCargo");
+  const dir = at >= 0 && parts[at - 1] === "Desktop" && parts[at + 1] ? parts[at + 1] : parts[parts.length - 1];
+  return REPO_NAMES[dir] ?? dir;
+}
+/** The tab's title: "Review NeoBase · dev", the branch cut to keep the tab short. */
+const tabTitle = (repo, branch) => `Review ${repo} · ${branch.length > 18 ? branch.slice(0, 17) + "…" : branch}`;
 
 export default class Review extends View {
   init(_props, cx) {
@@ -88,7 +111,7 @@ export default class Review extends View {
   initDialog(cx) {
     this.choices = []; this.selected = 0; this.error = null; this.loading = true;
     this.handle.focus();
-    const where = location();
+    const where = location(props());
     this.space = where.space;
     if (checking()) { this.loading = false; return; }
     if (!where.cwd) { this.error = "No folder: focus a terminal in the repo to review."; this.loading = false; return; }
@@ -107,7 +130,7 @@ export default class Review extends View {
         if (!commits.length) commits = (await git(["log", `--max-count=${MAX_COMMITS}`, `--format=%H${SEP}%s${SEP}%an${SEP}%ar`, "HEAD"], at))
           .split("\n").filter(Boolean).map((l) => { const [sha, subject, author, when] = l.split(SEP); return { sha, subject, author, when }; });
         const own = mergeBase && commits.length && commits[commits.length - 1].sha !== mergeBase && (await git(["rev-list", "--count", `${mergeBase}..HEAD`], at)).trim() !== "0";
-        this.repo = { root, on: where.on, branch, name: root.split("/").pop() };
+        this.repo = { root, on: where.on, branch, name: repoName(root) };
         this.choices = [
           ...(own ? [{ from: mergeBase, title: `Whole branch since ${base.replace("origin/", "")}`, detail: plural(commits.length, "commit") }] : []),
           ...commits.map((c, i) => ({ fromCommit: c.sha, title: c.subject, detail: `${short(c.sha)} · ${c.author} · ${c.when}`, count: i + 1 })),
@@ -130,7 +153,7 @@ export default class Review extends View {
         const from = c.from ?? await parentOf(c.fromCommit, { cwd: repo.root, on: repo.on });
         closeOverlay(props().overlay);
         run("tab.new", {
-          name: `Review ${repo.branch || short(from)}`,
+          name: tabTitle(repo.name, repo.branch || short(from)),
           ...(this.space ? { space: this.space } : {}),
           mod: MOD,
           props: { folder: repo.root, on: repo.on, from, branch: repo.branch },
@@ -236,6 +259,14 @@ export default class Review extends View {
     this.scroll.scroll_to_item(0);
   }
 
+  /** Puts row `row` at the top of the diff. scroll_to_item only scrolls as far as needed, which
+   *  leaves a row below the view at the bottom edge: aim a screen further down then. */
+  jumpTo(row, size) {
+    const height = rowHeight(size), top = Math.round(this.scroll.offset().y / height);
+    const rows = Math.max(1, Math.floor(this.scroll.viewport_size().height / height));
+    this.scroll.scroll_to_item(row > top ? Math.min(this.rows.length - 1, row + rows - 1) : row);
+  }
+
   show(sha, cx) {
     if (this.shown === sha) return;
     this.shown = sha; this.loading = true;
@@ -253,22 +284,23 @@ export default class Review extends View {
       const f = r.file, parts = f.path.split("/"), name = parts.pop();
       return h_flex().w_full().h(height).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_color(t.border)
         .text_size(12)
-        .child(div().text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : t.blocked).child(f.status))
-        .child(div().text_color(t.dim).child(parts.length ? parts.join("/") + "/" : "")).child(div().font_semibold().child(name))
+        .child(div().px(5).rounded(4).bg(statusColor(t, f.status) + "33").text_color(statusColor(t, f.status)).font_semibold().child(f.status))
+        .child(h_flex().child(div().text_color(t.muted).child(parts.length ? parts.join("/") + "/" : "")).child(div().font_semibold().child(name)))
         .child(div().text_color(t.ansi2).child(`+${f.add}`)).child(div().text_color(t.ansi1).child(`−${f.del}`));
     }
-    if (r.kind === "@") return div().w_full().h(height).flex_none().px(10).truncate().bg(t.surface).text_color(t.dim).child(r.text);
-    const number = (n) => div().w(gutter).flex_none().pr(6).text_right().text_color(t.dim).child(n === undefined ? "" : String(n));
-    return h_flex().w_full().h(height).flex_none()
-      .when(r.kind === "+", (e) => e.bg(t.ansi2 + "1c")).when(r.kind === "-", (e) => e.bg(t.ansi1 + "1c"))
-      .child(number(r.old)).child(number(r.new))
-      .child(div().w(14).flex_none().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.dim).child(r.kind === " " ? "" : r.kind))
-      .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "" ? t.dim : t.foreground).child(r.text));
+    if (r.kind === "@") return div().w_full().h(height).flex_none().px(10).truncate().bg(t.ansi4 + "1f").text_color(t.ansi4).child(r.text);
+    // Added and removed lines as in GitLab: a tinted line, a stronger tint behind the numbers.
+    const tint = r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : null;
+    const number = (n) => div().w(gutter).flex_none().pr(6).text_right().text_color(tint ?? t.muted).child(n === undefined ? "" : String(n));
+    return h_flex().w_full().h(height).flex_none().when(Boolean(tint), (e) => e.bg(tint + "26"))
+      .child(h_flex().flex_none().h_full().items_center().when(Boolean(tint), (e) => e.bg(tint + "33")).child(number(r.old)).child(number(r.new)))
+      .child(div().w(18).flex_none().pl(4).text_color(tint ?? t.dim).child(tint ? r.kind : ""))
+      .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "" ? t.muted : t.foreground).child(r.text));
   }
 
   sideRow(id, selected, t, on_click, ...children) {
     return h_flex().id(id).min_h(28).flex_none().px(8).py(3).gap(8).items_center().rounded(6).cursor_pointer()
-      .when(selected, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click(on_click).children(children);
+      .when(selected, (e) => e.bg(t.accent + "33")).hover((s) => s.bg(selected ? t.accent + "40" : t.hover)).on_click(on_click).children(children);
   }
 
   renderTab(t) {
@@ -280,29 +312,31 @@ export default class Review extends View {
 
     const commits = v_flex().gap(1)
       .child(this.sideRow("all", this.shown === null, t, (_e, cx) => this.show(null, cx),
-        div().flex_1().font_semibold().child("All changes"), div().text_size(11).text_color(t.dim).child(plural(this.commits.length, "commit"))))
+        div().flex_1().font_semibold().child("All changes"), div().text_size(11).text_color(t.muted).child(plural(this.commits.length, "commit"))))
       .children(this.commits.map((c) => this.sideRow(`c-${c.sha}`, this.shown === c.sha, t, (_e, cx) => this.show(c.sha, cx),
         v_flex().flex_1().min_w(0)
           .child(div().truncate().child(c.subject))
-          .child(div().truncate().text_size(11).text_color(t.dim).child(`${short(c.sha)} · ${c.author} · ${c.when}`)))));
+          .child(h_flex().gap(6).text_size(11).child(div().flex_none().text_color(t.accent).child(short(c.sha)))
+            .child(div().truncate().text_color(t.muted).child(`${c.author} · ${c.when}`))))));
     const files = v_flex().gap(1).children(this.files.map((f) => {
       const parts = f.path.split("/"), name = parts.pop();
-      return this.sideRow(`f-${f.path}`, false, t, (_e, cx) => { this.scroll.scroll_to_item(f.row); cx.notify(); },
-        div().w(12).flex_none().text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : t.blocked).child(f.status),
+      return this.sideRow(`f-${f.path}`, false, t, (_e, cx) => { this.jumpTo(f.row, size); cx.notify(); },
+        div().w(12).flex_none().text_size(11).font_semibold().text_color(statusColor(t, f.status)).child(f.status),
         v_flex().flex_1().min_w(0).child(div().truncate().child(name))
-          .when(parts.length > 0, (e) => e.child(div().truncate().text_size(11).text_color(t.dim).child(parts.join("/")))),
+          .when(parts.length > 0, (e) => e.child(div().truncate().text_size(11).text_color(t.muted).child(parts.join("/")))),
         div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.add}`), div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.del}`));
     }));
-    const heading = (text) => div().px(8).pt(10).pb(4).text_size(11).font_semibold().text_color(t.muted).child(text);
+    const heading = (text) => div().px(8).pt(10).pb(4).text_size(11).font_semibold().text_color(t.foreground).child(text.toUpperCase());
 
     return v_flex().id("review").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .child(h_flex().h(40).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
-        .child(div().font_semibold().child(this.branch || "detached HEAD"))
-        .child(div().text_color(t.dim).child(`${plural(this.commits.length, "commit")} since ${short(this.from)}`))
-        .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`))
+        .child(div().font_semibold().child(repoName(this.where.cwd)))
+        .child(div().px(7).py(1).rounded(5).bg(t.accent + "33").text_color(t.accent).font_semibold().child(this.branch || "detached HEAD"))
+        .child(div().text_color(t.muted).child(`${plural(this.commits.length, "commit")} since ${short(this.from)}`))
+        .child(div().text_color(t.ansi2).font_semibold().child(`+${add}`)).child(div().text_color(t.ansi1).font_semibold().child(`−${del}`))
         .child(div().flex_1())
-        .when(this.loading, (e) => e.child(div().text_size(11).text_color(t.dim).child("Loading…")))
-        .child(div().id("refresh").px(8).py(3).rounded(6).text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+        .when(this.loading, (e) => e.child(div().text_size(11).text_color(t.muted).child("Loading…")))
+        .child(div().id("refresh").px(8).py(3).rounded(6).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.reload(cx)).child("Refresh")))
       .when(moved, (e) => e.child(div().px(14).py(4).text_size(11).text_color(t.blocked).bg(t.surface)
         .child(`The checkout is now on ${this.current || "a detached HEAD"}: this shows its commits, not ${this.branch}'s.`)))
