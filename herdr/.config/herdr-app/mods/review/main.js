@@ -6,11 +6,11 @@
 //   HEAD is read again every few seconds, so commits made during the review show up.
 //   Clicking a line number opens a comment box (shift-click extends the lines); comments show
 //   as threads under their lines, with replies, Resolve and Reopen (see comments.js).
-import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar } from "gpui-base";
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar, TextView } from "gpui-base";
 import { checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, settings, spaces, theme, window } from "herdr";
 import { cli, findCode, listComments } from "./comments.js";
-import { Chunk, Composer, OWNERS, Thread, badge, fileColor, plural } from "./parts.js";
+import { Chunk, Composer, OWNERS, Thread, badge, fileColor, mono, plainMd, plural } from "./parts.js";
 
 const MOD = "review";
 // Errors and slow redraws (over 30 ms) go to data/review.log, to find out what went wrong.
@@ -32,8 +32,11 @@ const MAX_COMMITS = 40;
 const MAX_ROWS = 40000;
 // A file with more diff lines than this starts folded, as in GitLab, so big diffs stay quick to draw.
 const FOLD_ROWS = 600;
-// Diff lines per nested view: few enough that a jump to a line lands close to it.
-const CHUNK = 16;
+// Diff lines per nested view. Text can be selected within one view, so not too few; a redraw
+// (a search match, a picked line) redraws its whole view, so not too many.
+const CHUNK = 48;
+// A jump puts this many lines above its target: one under the sticky file name, two to read.
+const LEAD = 3;
 // Reads write nothing under .git, so they never wake folder watches (as in the Changes panel).
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const SEP = "\x1f";
@@ -226,7 +229,7 @@ export default class Review extends View {
     this.commits = []; this.shown = null; this.files = []; this.base = []; this.longest = 0; this.gutterChars = 3;
     this.comments = []; this.placed = new Map(); this.threads = new Map(); this.diffWidth = 900; this.unfolded = new Set();
     this.parts = []; this.partByKey = new Map(); this.entities = new Map(); this.heights = new Map(); this.seq = 0; this.diffSeq = 0;
-    this.sel = null; this.busy = false; this.search = { open: false, query: "", matches: [], at: -1 };
+    this.sel = null; this.busy = false; this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
     this.key = `review-${Math.random().toString(36).slice(2)}`;
     OWNERS.set(this.key, this);
     this.scroll = ScrollHandle.new();
@@ -257,13 +260,19 @@ export default class Review extends View {
     OWNERS.delete(this.key);
   }
 
-  /** Marks what needs drawing again; the 50 ms timer rebuilds. `files`: paths whose chunks redraw. */
-  invalidate({ all = false, files = [], threads = false } = {}) {
+  /** Marks what needs drawing again; the 50 ms timer rebuilds, or `now(cx)` at once.
+   *  `files`: paths whose chunks redraw; `rows`: diff rows whose chunks redraw; `ids`: threads. */
+  invalidate({ all = false, files = [], threads = false, rows = [], ids = [] } = {}) {
     this.dirty = true;
-    this.redraw ??= { all: false, files: new Set(), threads: false };
+    this.redraw ??= { all: false, files: new Set(), threads: false, rows: new Set(), ids: new Set() };
     this.redraw.all ||= all; this.redraw.threads ||= threads;
     for (const f of files) if (f) this.redraw.files.add(f);
+    for (const r of rows) if (r !== undefined && r >= 0) this.redraw.rows.add(r);
+    for (const i of ids) if (i !== undefined && i !== null) this.redraw.ids.add(i);
   }
+
+  /** Rebuilds and redraws now, for what follows a click or a key. */
+  now(cx) { if (this.dirty) this.rebuild(cx); cx.notify(); }
 
   say(text) { this.note = text; this.invalidate(); }
 
@@ -320,7 +329,7 @@ export default class Review extends View {
     this.longest = longest;
     this.gutterChars = Math.max(3, String(number).length);
     this.sel = null; this.fileTexts = new Map(); this.unfolded = new Set(); this.diffSeq++;
-    this.search.matches = []; this.search.at = -1;
+    this.search.matches = []; this.search.byRow = new Map(); this.search.at = -1; this.focus = null;
     if (this.search.query) this.find(this.search.query);
     this.invalidate({ all: true });
     this.scroll.scroll_to_item(0);
@@ -366,7 +375,9 @@ export default class Review extends View {
       if (row < 0 && !note) note = `On line ${line}, which this diff doesn't show.`;
       const at = row < 0 ? file.row : row;
       placed.set(at, [...(placed.get(at) ?? []), c.id]);
-      threads.set(c.id, { ...c, note, row: at });
+      // A jump to the thread shows the first line it's about.
+      const first = row < 0 ? -1 : this.anchorRow(c.path, side, line - (c.last - c.first));
+      threads.set(c.id, { ...c, note, row: at, focus: first >= 0 ? first : at });
     }
     this.placed = placed; this.threads = threads;
     this.invalidate({ threads: true });
@@ -390,11 +401,13 @@ export default class Review extends View {
         list.push({ key: `${this.diffSeq}:${f.row}:folded`, kind: "chunk", file: f, start: f.row, end: f.row + 1, folded: end - f.row - 1 });
         return;
       }
+      // A cut LEAD rows above the jump target, so a jump can put that part at the top.
+      const cut = this.focus > f.row && this.focus < end ? Math.max(f.row + 1, this.focus - LEAD) : -1;
       let start = f.row;
       for (let k = f.row; k < end; k++) {
         const after = [...(this.placed.get(k) ?? []).map((id) => ({ key: `t:${id}`, kind: "thread", file: f, id }))];
         if (k === composerAt) after.push({ key: "composer", kind: "composer", file: f });
-        if (k + 1 - start >= CHUNK || after.length || k === end - 1) {
+        if (k + 1 - start >= CHUNK || after.length || k === end - 1 || k + 1 === cut) {
           list.push({ key: `${this.diffSeq}:${start}-${k + 1}`, kind: "chunk", file: f, start, end: k + 1 });
           list.push(...after);
           start = k + 1;
@@ -406,7 +419,8 @@ export default class Review extends View {
 
   /** Makes the nested views for the current parts, reusing those whose key stays. */
   rebuild(cx) {
-    const redraw = this.redraw ?? { all: false, files: new Set(), threads: false };
+    const redraw = this.redraw ?? { all: false, files: new Set(), threads: false, rows: new Set(), ids: new Set() };
+    const hitRows = (p) => { for (const r of redraw.rows) if (r >= p.start && r < p.end) return true; return false; };
     this.dirty = false; this.redraw = null;
     const parts = this.partList(), keep = new Set(parts.map((p) => p.key));
     for (const [key, entity] of this.entities) if (!keep.has(key)) { entity.release(); this.entities.delete(key); this.heights.delete(key); }
@@ -415,7 +429,8 @@ export default class Review extends View {
       const existing = this.entities.get(part.key);
       if (!existing) {
         this.entities.set(part.key, cx.new(part.kind === "chunk" ? Chunk : part.kind === "thread" ? Thread : Composer, props));
-      } else if (redraw.all || part.kind === "composer" || (part.kind === "thread" && redraw.threads) || redraw.files.has(part.file.path)) {
+      } else if (redraw.all || part.kind === "composer" || redraw.files.has(part.file.path)
+        || (part.kind === "thread" && (redraw.threads || redraw.ids.has(part.id))) || (part.kind === "chunk" && hitRows(part))) {
         existing.set_props({ ...props, v: ++this.seq });
       }
       part.entity = this.entities.get(part.key);
@@ -452,9 +467,15 @@ export default class Review extends View {
    *  down would stop at the bottom edge: go to the end first, then back up to it. */
   jumpTo(index, cx) {
     if (index < 0 || index >= this.parts.length) return;
-    if (this.partTop(index) > this.scroll.offset().y + 1) {
-      this.scroll.scroll_to_item(this.parts.length - 1);
-      cx.timer.after(40, (cx) => { this.scroll.scroll_to_item(index); cx.notify(); });
+    const top = this.partTop(index);
+    if (top > this.scroll.offset().y + 1) {
+      // First to the part that ends a screen below the target, which leaves the target just above
+      // the top edge (not to the very end, which flashes the end of the diff), then up to it.
+      const screen = this.scroll.viewport_size().height || 600;
+      let past = index, y = top;
+      while (past < this.parts.length - 1 && y + this.partHeight(this.parts[past]) < top + screen + 1) y += this.partHeight(this.parts[past++]);
+      this.scroll.scroll_to_item(past);
+      cx.timer.after(20, (cx) => { this.scroll.scroll_to_item(index); cx.notify(); });
     } else {
       this.scroll.scroll_to_item(index);
     }
@@ -463,6 +484,19 @@ export default class Review extends View {
   /** The part that shows base row `row`. */
   partOfRow(row) {
     return this.parts.findIndex((p) => p.kind === "chunk" && row >= p.start && row < p.end);
+  }
+
+  /** Scrolls diff row `row` near the top: LEAD rows above it, below the sticky file name. */
+  jumpToRow(row, cx) {
+    if (row === undefined || row < 0) return;
+    this.focus = row;
+    this.invalidate();
+    this.rebuild(cx);
+    const first = this.files.findLast((f) => f.row <= row)?.row ?? 0;
+    const index = this.partOfRow(row - LEAD <= first ? first : row - LEAD);
+    this.jumpTo(index, cx);
+    cx.notify();
+    return index;
   }
 
   unfold(path) { this.unfolded.add(path); this.invalidate({ files: [path] }); }
@@ -475,10 +509,13 @@ export default class Review extends View {
     let top = 0;
     this.parts.forEach((p, i) => { if (p.kind === "thread") list.push({ i, top, id: p.id }); top += this.partHeight(p); });
     if (!list.length) return;
-    const next = by > 0 ? list.find((x) => x.top > y + 2) ?? list[0] : [...list].reverse().find((x) => x.top < y - 2) ?? list[list.length - 1];
+    // Still where the last jump left it: step from that thread, though its lines sit above it.
+    const j = this.lastJump, at = j && Math.abs(this.partTop(j.index) - y) < 4 ? list.findIndex((x) => x.id === j.id) : -1;
+    const next = at >= 0 ? list[(at + by + list.length) % list.length]
+      : by > 0 ? list.find((x) => x.top > y + 2) ?? list[0] : [...list].reverse().find((x) => x.top < y - 2) ?? list[list.length - 1];
+    this.invalidate({ ids: [this.currentThread, next.id] });
     this.currentThread = next.id;
-    this.invalidate({ threads: true });
-    this.jumpTo(next.i, cx);
+    this.lastJump = { id: next.id, index: this.jumpToRow(this.threads.get(next.id)?.focus, cx) };
   }
 
   openSearch(cx) {
@@ -489,45 +526,46 @@ export default class Review extends View {
   }
 
   closeSearch(cx) {
-    const files = this.matchFiles();
-    this.search = { open: false, query: "", matches: [], at: -1 };
+    const rows = this.search.matches.map((m) => m.row);
+    this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
     this.searchInput.set_value(""); this.searchInput.blur(); this.handle.focus();
-    this.invalidate({ files });
-    cx.notify();
+    this.invalidate({ rows });
+    this.now(cx);
   }
 
-  matchFiles() {
-    return [...new Set(this.search.matches.map((k) => this.base[k]?.file?.path))];
-  }
-
-  /** Finds the query in the diff's lines and goes to the first match from the top. */
+  /** Finds every place the query is in the diff's lines (case ignored) and goes to the first. */
   find(query, cx) {
-    const before = this.matchFiles(), q = query.trim().toLowerCase();
-    this.search.query = query;
-    this.search.matches = q ? this.base.flatMap((r, k) => (r.text && r.kind !== "@" && r.text.toLowerCase().includes(q) ? [k] : [])) : [];
-    this.search.set = new Set(this.search.matches);
-    this.search.at = -1;
-    this.invalidate({ files: [...before, ...this.matchFiles()] });
-    if (cx && this.search.matches.length) this.step(1, cx);
+    const before = this.search.matches.map((m) => m.row), q = query.trim().toLowerCase();
+    const matches = [], byRow = new Map();
+    if (q) this.base.forEach((r, row) => {
+      if (!r.text || r.kind === "@" || r.kind === "file") return;
+      const text = r.text.toLowerCase();
+      for (let at = text.indexOf(q); at >= 0; at = text.indexOf(q, at + q.length)) {
+        matches.push({ row, at });
+        byRow.set(row, [...(byRow.get(row) ?? []), matches.length - 1]);
+      }
+    });
+    Object.assign(this.search, { query, matches, byRow, length: q.length, at: -1 });
+    this.invalidate({ rows: [...before, ...byRow.keys()] });
+    if (cx && matches.length) this.step(1, cx);
+    else if (cx) this.now(cx);
   }
 
   step(by, cx) {
     const s = this.search, n = s.matches.length;
     if (!n) return;
-    const was = s.matches[s.at];
+    const was = s.matches[s.at]?.row;
     s.at = s.at < 0 ? 0 : (s.at + by + n) % n;
-    const row = s.matches[s.at], path = this.base[row].file.path;
-    if (!this.unfolded.has(path)) this.unfolded.add(path);
-    this.invalidate({ files: [path, this.base[was]?.file?.path] });
-    // The parts change with the unfolding: jump once they're rebuilt.
-    cx.timer.after(70, (cx) => { this.jumpTo(this.partOfRow(row), cx); cx.notify(); });
-    cx.notify();
+    const row = s.matches[s.at].row, path = this.base[row].file.path;
+    this.unfolded.add(path);
+    this.invalidate({ rows: [was, row] });
+    this.jumpToRow(row, cx);
   }
 
   // -- Writing comments --
 
   /** A press on a line's numbers: comment on it; with shift, extend the lines of the open box. */
-  pick(row, extend) {
+  pick(row, extend, cx) {
     const r = this.base[row];
     if (!r || !r.kind || !"+- ".includes(r.kind)) return;
     if (this.blocked()) return this.say(this.blocked());
@@ -540,6 +578,7 @@ export default class Review extends View {
     }
     this.note = null;
     this.invalidate({ files: [before, path] });
+    if (cx) this.now(cx);
   }
 
   cancel() {
@@ -584,21 +623,21 @@ export default class Review extends View {
   fileHeader(f, t, m, sticky) {
     const parts = f.path.split("/"), name = parts.pop();
     const open = this.comments.filter((c) => c.path === f.path && c.status === "open").length;
-    return h_flex().w_full().h(m.row).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_color(t.border)
+    return h_flex().w_full().h(m.row).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_color(t.border).font_family(mono())
       .when(sticky, (e) => e.border_b(1).shadow_md())
       .text_size(12)
       .child(div().px(5).rounded(4).bg(fileColor(t, f.status) + "33").text_color(fileColor(t, f.status)).font_semibold().child(f.status))
-      .child(h_flex().child(div().text_color(t.muted).child(parts.length ? parts.join("/") + "/" : "")).child(div().font_semibold().child(name)))
+      .child(TextView.markdown(`path-${sticky ? "stuck" : f.row}`, `${plainMd(parts.length ? parts.join("/") + "/" : "")}**${plainMd(name)}**`).selectable(true)
+        .on_selection_change((sel) => { this.copied = sel?.text ?? null; }))
       .child(div().text_color(t.ansi2).child(`+${f.add}`)).child(div().text_color(t.ansi1).child(`−${f.del}`))
       .when(open > 0, (e) => e.child(badge(plural(open, "open comment"), t.ansi3)));
   }
 
-  /** One diff row, drawn by a Chunk (no handlers: the chunk takes the presses). */
+  /** One diff row's backdrop, drawn by a Chunk (no handlers: the chunk takes the presses). The
+   *  code itself is in the chunk's selectable text, laid over the rows. */
   lineRow(r, k, t, m) {
     if (r.kind === "file") return this.fileHeader(r.file, t, m, false);
-    const found = this.search.set?.has(k), current = found && this.search.matches[this.search.at] === k;
-    const mark = (e) => e.when(Boolean(found), (x) => x.bg(t.ansi3 + (current ? "77" : "33")));
-    if (r.kind === "@") return mark(div().w_full().h(m.row).flex_none().px(10).truncate().bg(t.ansi4 + "1f").text_color(t.ansi4)).child(r.text);
+    if (r.kind === "@") return div().w_full().h(m.row).flex_none().px(10).truncate().bg(t.ansi4 + "1f").text_color(t.ansi4).child(r.text);
     // Added and removed lines as in GitLab: a tinted line, a stronger tint behind the numbers.
     const tint = r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : null;
     const s = this.sel, side = r.kind === "-" ? "old" : "new", line = side === "old" ? r.old : r.new;
@@ -608,8 +647,7 @@ export default class Review extends View {
       .child(h_flex().flex_none().h_full().items_center().when(Boolean(r.kind), (e) => e.cursor_pointer())
         .when(Boolean(tint), (e) => e.bg(tint + "33")).when(Boolean(selected), (e) => e.bg(t.accent + "66"))
         .child(number(r.old)).child(number(r.new)))
-      .child(div().w(18).flex_none().pl(4).text_color(tint ?? t.dim).child(tint ? r.kind : ""))
-      .child(mark(div().flex_1().min_w(0).truncate().text_color(r.kind === "" ? t.muted : t.foreground)).child(r.text));
+      .child(div().w(18).flex_none().pl(4).text_color(tint ?? t.dim).child(tint ? r.kind : ""));
   }
 
   sideRow(id, selected, t, on_click, ...children) {
@@ -659,14 +697,18 @@ export default class Review extends View {
     }));
     const heading = (text) => div().px(8).pt(10).pb(4).text_size(11).font_semibold().text_color(t.foreground).child(text.toUpperCase());
     const notice = this.note || this.error, s = this.search;
-    const icon = (id, label, on_click) => div().id(id).w(26).h(26).flex().items_center().justify_center().rounded(6).border_1().border_color(t.border)
-      .cursor_pointer().hover((st) => st.bg(t.hover)).on_click(on_click).child(label);
+    const icon = (id, name, on_click, active = false) => div().id(id).w(28).h(28).flex().items_center().justify_center().rounded(6).border_1()
+      .border_color(active ? t.accent : t.border).cursor_pointer().hover((st) => st.bg(t.hover)).on_click(on_click)
+      .child(svg(`mods/review/${name}.svg`).size(16).text_color(t.foreground));
 
     return v_flex().id("review").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
       .on_mouse_down("left", () => this.handle.focus())
       .on_key_down((e, cx) => {
-        if (e.key === "f" && (e.modifiers.control || e.modifiers.platform)) this.openSearch(cx);
+        const mod = e.modifiers.control || e.modifiers.platform;
+        if (e.key === "f" && mod) this.openSearch(cx);
+        // Copies the text last selected in the diff, a file name or a comment.
+        else if (e.key === "c" && mod && this.copied) cx.write_to_clipboard(this.copied);
         else if (e.key === "escape" && s.open) this.closeSearch(cx);
         else return;
         cx.stop_propagation();
@@ -681,9 +723,9 @@ export default class Review extends View {
         .when(this.loading || this.busy, (e) => e.child(div().text_size(11).text_color(t.muted).child(this.busy ? "Saving…" : "Loading…")))
         .when(threadCount > 0, (e) => e.child(h_flex().gap(4).items_center()
           .child(div().text_size(11).text_color(t.muted).child(plural(threadCount, "comment")))
-          .child(icon("prev-comment", "↑", (_e, cx) => this.stepThread(-1, cx)))
-          .child(icon("next-comment", "↓", (_e, cx) => this.stepThread(1, cx)))))
-        .child(icon("find", "⌕", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx))))
+          .child(icon("prev-comment", "chevron-up", (_e, cx) => this.stepThread(-1, cx)))
+          .child(icon("next-comment", "chevron-down", (_e, cx) => this.stepThread(1, cx)))))
+        .child(icon("find", "search", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx)), s.open))
         .child(div().id("refresh").px(8).py(3).rounded(6).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer().hover((st) => st.bg(t.hover))
           .on_click((_e, cx) => this.reload(cx)).child("Refresh")))
       .when(s.open, (e) => e.child(h_flex().h(38).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
@@ -696,8 +738,8 @@ export default class Review extends View {
           .child(Input.new(this.searchInput).h_full().text_size(12).text_color(t.foreground)))
         .child(div().text_size(11).text_color(s.matches.length || !s.query ? t.muted : t.ansi1)
           .child(s.query ? (s.matches.length ? `${s.at + 1} of ${s.matches.length}` : "No matches") : ""))
-        .child(icon("prev-match", "↑", (_e, cx) => this.step(-1, cx)))
-        .child(icon("next-match", "↓", (_e, cx) => this.step(1, cx)))
+        .child(icon("prev-match", "chevron-up", (_e, cx) => this.step(-1, cx)))
+        .child(icon("next-match", "chevron-down", (_e, cx) => this.step(1, cx)))
         .child(div().text_size(11).text_color(t.muted).child("Enter next · Shift+Enter previous · Esc closes"))))
       .when(moved, (e) => e.child(div().px(14).py(4).text_size(11).text_color(t.blocked).bg(t.surface)
         .child(`The checkout is now on ${this.current || "a detached HEAD"}: this shows its commits, not ${this.branch}'s.`)))
@@ -708,7 +750,7 @@ export default class Review extends View {
             .child(heading("Commits")).child(commits)
             .child(heading(this.shown ? "Files in this commit" : "Files")).child(files))
           .child(Scrollbar.vertical("review-side").absolute().inset_0()))
-        .child(div().id("review-diff-area").flex_1().min_w(0).h_full().relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+        .child(div().id("review-diff-area").flex_1().min_w(0).h_full().relative().text_size(size)
           .on_size_change((sz, cx) => {
             const w = sz.width / (settings().zoom ?? 1);
             if (Math.abs(w - this.diffWidth) > 1) { this.diffWidth = w; cx.notify(); }

@@ -3,7 +3,7 @@
 // not the whole diff. They draw from their review tab's data (OWNERS) and call its methods; the
 // tab tells a piece to redraw by giving it new props (a higher `v`).
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Textarea, TextareaState } from "gpui-base";
+import { v_flex, h_flex, Textarea, TextareaState, TextView } from "gpui-base";
 import { settings, theme } from "herdr";
 import { KINDS } from "./comments.js";
 
@@ -26,6 +26,27 @@ export function button(id, label, t, on_click, { solid = false, color = null } =
 }
 
 const zoom = () => settings().zoom ?? 1;
+export const mono = () => settings().font_family ?? "JetBrains Mono";
+
+// Plain text as Markdown that shows it as it is: punctuation escaped, spaces kept (no-break).
+const PUNCT = /[!-\/:-@\[-`{-~]/;
+/** One line as Markdown, and where each of its characters starts in it (for highlights). */
+export function mdLine(text) {
+  // A zero-width space first: Markdown drops spaces (even no-break ones) at a line's start.
+  let md = "\u200b";
+  const at = new Array(text.length + 1);
+  for (let i = 0; i < text.length; i++) {
+    at[i] = md.length;
+    const ch = text[i];
+    md += ch === " " ? "\u00a0" : PUNCT.test(ch) ? "\\" + ch : ch;
+  }
+  at[text.length] = md.length;
+  return { md, at };
+}
+/** Lines of plain text as Markdown, one hard break between lines. */
+export const plainMd = (text) => text.split("\n").map((l) => mdLine(l).md).join("  \n");
+// Comments are Markdown as written; a single newline still breaks the line, as typed.
+const commentMd = (text) => (text || " ").replace(/\n/g, "  \n");
 // A text field keeps its clicks: the tab focuses itself on a press for Ctrl+F otherwise.
 const field = (el) => div().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(el);
 
@@ -40,16 +61,35 @@ export class Chunk extends Part {
   render() {
     const o = this.owner, part = o?.partByKey.get(this.p.key);
     if (!part) return div();
-    const t = theme(), m = o.m, rows = [];
-    for (let k = part.start; k < part.end; k++) rows.push(o.lineRow(o.base[k], k, t, m));
-    return v_flex().id("chunk").w_full().min_w(o.width)
+    const t = theme(), m = o.m, rows = [], lines = [], marks = [], s = o.search;
+    // The file name row has its own text; the code starts under it.
+    const from = o.base[part.start]?.kind === "file" ? part.start + 1 : part.start;
+    let offset = 0;
+    for (let k = part.start; k < part.end; k++) {
+      const r = o.base[k];
+      rows.push(o.lineRow(r, k, t, m));
+      if (k < from) continue;
+      const { md, at } = mdLine(r.kind === "@" || r.kind === "file" ? "" : (r.text ?? "").slice(0, 400));
+      for (const i of s.byRow?.get(k) ?? []) {
+        const x = s.matches[i].at, end = Math.min(x + s.length, at.length - 1);
+        if (x < at.length - 1) marks.push([offset + at[x], offset + at[end], i === s.at]);
+      }
+      lines.push(md); offset += md.length + 3;
+    }
+    // All code of the chunk as one selectable text over the rows; every match marked, the current one stronger.
+    let code = TextView.markdown("code", lines.join("  \n")).selectable(true)
+      .on_selection_change((sel) => { o.copied = sel?.text ?? null; });
+    for (const [a, b, current] of marks) code = code.highlight_range(a, b, current ? t.ansi3 + "cc" : t.ansi3 + "55");
+    return v_flex().id("chunk").relative().w_full().min_w(o.width).font_family(mono())
       .on_mouse_down("left", (e, cx) => {
         const x = (e.local_position?.x ?? Infinity) / zoom(), y = (e.local_position?.y ?? -1) / zoom();
         if (x > m.gutters || y < 0) return;
         const k = part.start + Math.floor(y / m.row);
-        if (k < part.end) o.pick(k, e.modifiers.shift);
+        if (k < part.end) o.pick(k, e.modifiers.shift, cx);
       })
       .children(rows)
+      .when(lines.length > 0, (e) => e.child(div().absolute().top((from - part.start) * m.row).left(m.gutters + 18)
+        .w(Math.max(200, o.width - m.gutters - 18)).line_height(`${m.row}px`).text_color(t.foreground).child(code)))
       .when(Boolean(part.folded), (e) => e.child(h_flex().h(m.row * 2).px(14).gap(10).items_center().text_color(t.muted)
         .child(`${part.folded} diff lines, folded to keep the review quick.`)
         .child(button("unfold", "Show them", t, () => o.unfold(part.file.path)))));
@@ -78,7 +118,9 @@ export class Thread extends Part {
     const t = theme(), m = o.m, color = commentColor(t, c.status);
     const lines = c.first === c.last ? `line ${c.first}` : `lines ${c.first}–${c.last}`;
     const current = o.currentThread === c.id;
-    return div().id("thread").w_full().min_w(o.width).flex_none().py(6).pl(m.gutters).pr(20)
+    const small = Math.max(11, m.size - 2);
+    const text = (id, md) => TextView.markdown(id, commentMd(md)).selectable(true).on_selection_change((sel) => { o.copied = sel?.text ?? null; });
+    return div().id("thread").w_full().min_w(o.width).flex_none().py(6).pl(m.gutters).pr(20).text_size(small)
       .on_size_change((s) => o.heights.set(this.p.key, s.height / zoom()))
       .child(v_flex().w(m.card).rounded(8).border_1().border_color(current ? t.accent : t.border).bg(t.popover).px(12).py(10).gap(4)
         .child(h_flex().h(24).flex_none().gap(8).items_center()
@@ -88,11 +130,12 @@ export class Thread extends Part {
           .child(badge(c.status, color))
           .child(div().text_size(11).text_color(t.muted).child(lines)))
         .when(Boolean(c.note), (e) => e.child(div().text_color(t.ansi3).child(c.note))
-          .child(v_flex().px(8).py(4).rounded(4).bg(t.surface).children(c.code.split("\n").slice(0, 4).map((l) => div().truncate().text_color(t.muted).child(l || " ")))))
-        .child(div().w_full().child(c.comment || " "))
-        .children(c.replies.map((r) => v_flex().pt(6).flex_none()
+          .child(div().px(8).py(4).rounded(4).bg(t.surface).font_family(mono()).text_color(t.muted)
+            .child(TextView.markdown("code", plainMd(c.code.split("\n").slice(0, 4).join("\n"))).selectable(true))))
+        .child(div().w_full().child(text("comment", c.comment)))
+        .children(c.replies.map((r, i) => v_flex().pt(6).flex_none()
           .child(div().font_semibold().text_color(r.by === "Claude" ? t.accent : t.foreground).child(`${r.by}:`))
-          .child(div().w_full().child(r.text || " "))))
+          .child(div().w_full().child(text(`reply-${i}`, r.text)))))
         .child(this.replying
           ? v_flex().pt(8).gap(6).flex_none()
             .child(field(Textarea.new(this.draft)).on_key_down((e, cx) => {
@@ -139,7 +182,7 @@ export class Composer extends Part {
       .when(this.kind === k, (e) => e.bg(t.accent + "40").text_color(t.foreground).font_semibold())
       .when(this.kind !== k, (e) => e.text_color(t.muted).hover((st) => st.bg(t.hover)))
       .on_click((_e, cx) => { this.kind = k; cx.notify(); }).child(KINDS[k]);
-    return div().id("composer").w_full().min_w(o.width).flex_none().py(6).pl(m.gutters).pr(20)
+    return div().id("composer").w_full().min_w(o.width).flex_none().py(6).pl(m.gutters).pr(20).text_size(Math.max(11, m.size - 2))
       .on_size_change((sz) => o.heights.set(this.p.key, sz.height / zoom()))
       .child(v_flex().w(m.card).rounded(8).border_1().border_color(t.accent).bg(t.popover).px(12).py(10).gap(6)
         .on_key_down((e, cx) => {
