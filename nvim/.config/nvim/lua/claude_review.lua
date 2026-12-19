@@ -1,6 +1,7 @@
 -- Review comments and questions about the selected code, saved to
--- .review/comments.md in the repo's main checkout (also for its worktrees). The
--- folder ignores itself. Claude works through the open entries with /review-comments and replies there.
+-- .review/comments.md in the repo's main checkout (also for its worktrees), with
+-- the branch they're about. The folder ignores itself. Claude works through the
+-- open entries with /review-comments and replies there.
 local M = {}
 
 local FILE = ".review/comments.md"
@@ -107,7 +108,7 @@ local function save(kind, text, ctx)
   local at = ctx.commit and (" @ " .. ctx.commit) or ""
   local entry = {
     "",
-    string.format("## #%d %s · %s:%s%s · open", id, kind, ctx.path, lines, at),
+    string.format("## #%d %s · %s:%s%s · %s · open", id, kind, ctx.path, lines, at, ctx.branch),
     "",
     "```" .. ctx.ft,
   }
@@ -173,19 +174,28 @@ function M.comment(kind)
     vim.notify("Not in a git repo", vim.log.levels.WARN)
     return
   end
-  local main = main_checkout(root)
+  -- Claude handles a comment in whichever checkout has its branch checked out
+  local res = vim.system({ "git", "-C", root, "branch", "--show-current" }, { text = true }):wait()
+  local branch = vim.trim(res.stdout or "")
+  if branch == "" then
+    vim.notify("Detached HEAD: check out a branch to comment on it", vim.log.levels.WARN)
+    return
+  end
   local ctx = {
-    main = main,
-    -- relative to the main checkout, so it includes .claude/worktrees/<name>/ in a
-    -- worktree; absolute for a worktree outside the main checkout
-    path = vim.startswith(root .. "/", main .. "/") and (root .. "/" .. path):sub(#main + 2) or (root .. "/" .. path),
+    main = main_checkout(root),
+    branch = branch,
+    path = path, -- relative to the repo top, the same in every checkout
     commit = commit,
     first = first,
     last = last,
     ft = vim.bo[bufnr].filetype,
     code = vim.api.nvim_buf_get_lines(bufnr, first - 1, last, false),
   }
-  local title = (kind == "question" and "Question" or "Change request") .. " · " .. vim.fn.fnamemodify(path, ":t")
+  local title = (kind == "question" and "Question" or "Change request")
+    .. " · "
+    .. vim.fn.fnamemodify(path, ":t")
+    .. " · "
+    .. branch
   compose(title, function(text)
     save(kind, text, ctx)
   end)
