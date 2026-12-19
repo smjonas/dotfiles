@@ -218,6 +218,10 @@ export default class Review extends View {
     this.searchInput.on("change", () => { this.searchTyped = Date.now(); });
     this.searchInput.on("submit", (_e, cx) => this.step(1, cx));
     trackTyping(this.searchInput);
+    // Editing a commit's title in the list: Enter saves, Esc cancels.
+    this.titleInput = InputState.new({ placeholder: "Commit title" });
+    this.titleInput.on("submit", () => this.saveTitle());
+    trackTyping(this.titleInput);
     if (checking() || !this.where.cwd) return;
     this.reload(cx);
     cx.spawn(async () => {
@@ -249,7 +253,7 @@ export default class Review extends View {
 
   async close() {
     for (const e of this.entities.values()) e.release();
-    this.scroll?.release(); this.searchInput?.release();
+    this.scroll?.release(); this.searchInput?.release(); this.titleInput?.release();
     OWNERS.delete(this.key);
   }
 
@@ -347,10 +351,41 @@ export default class Review extends View {
     return sha ? Math.max(0, this.commits.findIndex((c) => c.sha === sha)) : 0;
   }
 
-  /** Edits an unpushed commit's message in Neovim, in a new tab: the latest by amending only its
-   *  message, an older one by a rebase that rewords it (the first commit of its to-do list),
-   *  stashing uncommitted changes meanwhile. */
+  /** Starts editing commit c's title in the list. */
+  editTitle(c, cx) {
+    this.retitling = c.sha;
+    this.titleInput.set_value(c.subject);
+    cx.notify();
+    cx.timer.after(40, () => this.titleInput.focus());
+  }
+
+  stopTitle() { this.retitling = null; this.titleInput.blur(); this.handle.focus(); this.invalidate(); }
+
+  /** Gives the commit being edited the new title, keeping the rest of its message: the latest by
+   *  amending only its message, an older one by a rebase that rewords it (the first commit of its
+   *  to-do list), stashing uncommitted changes meanwhile. Commit hooks run as usual. */
+  async saveTitle() {
+    const c = this.commits.find((x) => x.sha === this.retitling), title = this.titleInput.value().trim();
+    if (!c || this.busy) return;
+    if (!title || title === c.subject) return this.stopTitle();
+    const file = `${home()}/.config/herdr-app/data/review-message.txt`;
+    await fs.writeFile(file, c.body ? `${title}\n\n${c.body}\n` : `${title}\n`);
+    const command = c.sha === this.head
+      ? `git commit --amend --only --cleanup=whitespace -F '${file}'`
+      : `GIT_SEQUENCE_EDITOR="sed -i '1s/^pick/reword/'" GIT_EDITOR="cp '${file}'" git -c commit.cleanup=whitespace rebase -i --autostash ${c.sha}^`;
+    this.busy = true; this.stopTitle();
+    const r = await exec("sh", ["-c", command], { cwd: this.where.cwd, on: this.where.on, timeout: 60000 }).catch((e) => ({ code: 1, stderr: String(e.message ?? e) }));
+    if (r.code !== 0) {
+      if (c.sha !== this.head) await exec("git", ["rebase", "--abort"], { cwd: this.where.cwd, on: this.where.on }).catch(() => {});
+      this.say(`Couldn't change the title: ${(r.stderr || r.stdout || "").trim().split("\n").pop()}`);
+    }
+    this.busy = false;
+    await this.reload();
+  }
+
+  /** The whole message of an unpushed commit in Neovim, in a new tab (see saveTitle for how). */
   reword(c) {
+    this.retitling = null; this.titleInput.blur();
     const script = c.sha === this.head ? "git commit --amend --only"
       : `GIT_SEQUENCE_EDITOR="sed -i '1s/^pick/reword/'" git rebase -i --autostash ${c.sha}^`;
     run("terminal.open", { argv: ["sh", "-c", `GIT_EDITOR=nvim ${script}`], folder: this.where.cwd, place: "tab" });
@@ -1056,12 +1091,25 @@ export default class Review extends View {
       .child(div().px(8).pb(4).text_size(11).text_color(t.dim).child("Click a commit · Shift+click for a range"))
       .children(this.commits.map((c, i) => this.sideRow(`c-${c.sha}`, Boolean(range) && i >= range[0] && i <= range[1], t, (e, cx) => this.pickCommit(i, e.modifiers?.shift, cx),
         v_flex().flex_1().min_w(0)
-          .child(div().truncate().child(c.subject))
+          .child(this.retitling === c.sha
+            ? h_flex().id("title-edit").gap(4).items_center()
+              .on_click((_e, cx) => cx.stop_propagation())
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_key_down((e, cx) => { if (e.key === "escape") { this.stopTitle(); cx.stop_propagation(); } })
+              .child(div().flex_1().min_w(0).h(24).px(6).flex().items_center().rounded(5).border_1().border_color(t.accent).bg(t.background)
+                .child(Input.new(this.titleInput).h_full().text_size(12).text_color(t.foreground)))
+              .child(this.smallIcon("title-nvim", "file-pen", t, "The whole message in Neovim", (_e, cx) => { cx.stop_propagation(); this.reword(c); }))
+            : div().truncate().child(c.subject))
           .child(h_flex().gap(6).text_size(11).child(div().flex_none().text_color(t.accent).child(short(c.sha)))
             .when(i < made, (e) => e.child(badge("new", t.accent)))
             .child(div().truncate().text_color(t.muted).child(`${c.author} · ${c.when}`))),
-        ...(this.unpushed?.has(c.sha) ? [this.smallIcon(`reword-${c.sha}`, "pencil", t, "Edit the commit message (not pushed yet)", (_e, cx) => { cx.stop_propagation(); this.reword(c); })] : []))
-        .tooltip(c.body ? `${c.subject}\n\n${c.body}` : c.subject)));
+        ...(this.unpushed?.has(c.sha) && this.hoveredCommit === c.sha && this.retitling !== c.sha
+          ? [this.smallIcon(`reword-${c.sha}`, "pencil", t, "Edit the title (not pushed yet)", (_e, cx) => { cx.stop_propagation(); this.editTitle(c, cx); })] : []))
+        .on_hover((on, cx) => {
+          const now = on ? c.sha : this.hoveredCommit === c.sha ? null : this.hoveredCommit;
+          if (now !== this.hoveredCommit) { this.hoveredCommit = now; cx.notify(); }
+        })
+        .when(this.retitling !== c.sha, (e) => e.tooltip(c.body ? `${c.subject}\n\n${c.body}` : c.subject))));
     const files = v_flex().gap(1).children(this.files.map((f) => {
       const parts = f.path.split("/"), name = parts.pop();
       const count = this.comments.filter((c) => c.path === f.path && c.status === "open").length;
