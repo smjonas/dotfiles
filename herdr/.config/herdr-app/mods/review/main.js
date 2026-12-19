@@ -7,17 +7,33 @@
 //   Clicking a line number opens a comment box (shift-click extends the lines); comments show
 //   as threads under their lines, with replies, Resolve and Reopen (see comments.js).
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle, Scrollbar, Textarea, TextareaState } from "gpui-base";
-import { checking, closeOverlay, exec, focused, panes, props, readTextFile, run, settings, spaces, theme, window } from "herdr";
-import { KINDS, cli, findCode, listComments } from "./comments.js";
+import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar } from "gpui-base";
+import { checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, settings, spaces, theme, window } from "herdr";
+import { cli, findCode, listComments } from "./comments.js";
+import { Chunk, Composer, OWNERS, Thread, badge, fileColor, plural } from "./parts.js";
 
 const MOD = "review";
+// Errors and slow redraws (over 30 ms) go to data/review.log, to find out what went wrong.
+import * as fs from "fs/promises";
+const perfLines = [];
+let perfQueued = false;
+const now = () => (globalThis.performance?.now ? performance.now() : Date.now());
+function perfLog(line) {
+  perfLines.push(`${new Date().toISOString().slice(11, 23)} ${line}`);
+  if (perfLines.length > 3000) perfLines.splice(0, 1000);
+  if (perfQueued) return;
+  perfQueued = true;
+  Promise.resolve().then(() => fs.writeFile(`${home()}/.config/herdr-app/data/review.log`, perfLines.join("\n") + "\n"))
+    .catch((e) => perfLines.push(`log write failed: ${e}`)).finally(() => { perfQueued = false; });
+}
 const BASES = ["origin/dev", "origin/main", "origin/master"];
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_COMMITS = 40;
 const MAX_ROWS = 40000;
 // A file with more diff lines than this starts folded, as in GitLab, so big diffs stay quick to draw.
 const FOLD_ROWS = 600;
+// Diff lines per nested view: few enough that a jump to a line lands close to it.
+const CHUNK = 16;
 // Reads write nothing under .git, so they never wake folder watches (as in the Changes panel).
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const SEP = "\x1f";
@@ -34,8 +50,6 @@ async function parentOf(sha, where) {
 }
 
 const short = (sha) => sha.slice(0, 10);
-const statusColor = (t, status) => (status === "A" ? t.ansi2 : status === "D" ? t.ansi1 : t.ansi3);
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 // The diff was laid out like the Changes panel's: rows 1.8 × the font size, characters 0.64 ×.
 const rowHeight = (size) => Math.ceil(size * 1.8), charWidth = (size) => size * 0.64;
@@ -202,16 +216,23 @@ export default class Review extends View {
   }
 
   // ---- The tab: commits, files, the diff and its comment threads ----
+  // The diff is a list of nested views (parts.js): chunks of up to CHUNK lines, a thread under the
+  // line it's about, the comment box under the selected lines. Data changes mark the tab dirty; a
+  // short timer then rebuilds the list (only the tab may create its parts) and redraws.
 
   initTab(p, cx) {
     this.where = { cwd: p?.folder, on: p?.on ?? null };
     this.from = p?.from; this.branch = p?.branch;
     this.commits = []; this.shown = null; this.files = []; this.base = []; this.longest = 0; this.gutterChars = 3;
-    this.comments = []; this.placed = new Map(); this.diffWidth = 900; this.heights = []; this.unfolded = new Set();
-    this.sel = null; this.kind = "change"; this.replyTo = null; this.busy = false;
+    this.comments = []; this.placed = new Map(); this.threads = new Map(); this.diffWidth = 900; this.unfolded = new Set();
+    this.parts = []; this.partByKey = new Map(); this.entities = new Map(); this.heights = new Map(); this.seq = 0; this.diffSeq = 0;
+    this.sel = null; this.busy = false; this.search = { open: false, query: "", matches: [], at: -1 };
+    this.key = `review-${Math.random().toString(36).slice(2)}`;
+    OWNERS.set(this.key, this);
     this.scroll = ScrollHandle.new();
-    this.draft = TextareaState.new({ placeholder: "Your comment", rows: 4 });
-    this.replyDraft = TextareaState.new({ placeholder: "Your reply", rows: 4 });
+    this.searchInput = InputState.new({ placeholder: "Find in the diff" });
+    this.searchInput.on("change", () => { this.searchTyped = Date.now(); });
+    this.searchInput.on("submit", (_e, cx) => this.step(1, cx));
     if (checking() || !this.where.cwd || !this.from) return;
     this.reload(cx);
     cx.spawn(async () => {
@@ -219,36 +240,48 @@ export default class Review extends View {
       this.me = name.split(/\s+/)[0] || "Reviewer";
     });
     cx.timer.every(3000, (cx) => this.poll(cx));
-    // The sticky file name follows the scroll position; redraw only when the file at the top changes.
-    cx.timer.every(120, (cx) => {
-      if (window()?.visible === false || !this.files.length) return;
+    let ticks = 0;
+    cx.timer.every(50, (cx) => {
+      if (this.searchTyped && Date.now() - this.searchTyped > 150) { this.searchTyped = 0; this.find(this.searchInput.value(), cx); }
+      if (this.dirty) { this.rebuild(cx); cx.notify(); return; }
+      // The sticky file name follows the scroll position; redraw only when the file at the top changes.
+      if (++ticks % 3 || window()?.visible === false || !this.parts.length) return;
       const top = this.topFile();
       if (top?.file !== this.stuck?.file || top?.sticky !== this.stuck?.sticky) cx.notify();
     });
   }
 
   async close() {
-    this.draft?.release(); this.replyDraft?.release(); this.scroll?.release();
+    for (const e of this.entities.values()) e.release();
+    this.scroll?.release(); this.searchInput?.release();
+    OWNERS.delete(this.key);
   }
+
+  /** Marks what needs drawing again; the 50 ms timer rebuilds. `files`: paths whose chunks redraw. */
+  invalidate({ all = false, files = [], threads = false } = {}) {
+    this.dirty = true;
+    this.redraw ??= { all: false, files: new Set(), threads: false };
+    this.redraw.all ||= all; this.redraw.threads ||= threads;
+    for (const f of files) if (f) this.redraw.files.add(f);
+  }
+
+  say(text) { this.note = text; this.invalidate(); }
 
   /** Reloads when the checkout moved (a new commit, another branch) or the comments changed. */
   poll(cx) {
     if (this.loading || window()?.visible === false) return;
-    cx.spawn(async (cx) => {
+    cx.spawn(async () => {
       const head = (await git(["rev-parse", "HEAD"], this.where).catch(() => "")).trim();
       const branch = (await git(["branch", "--show-current"], this.where).catch(() => "")).trim();
-      if ((head && head !== this.head) || branch !== this.current) return this.reload(cx);
+      if ((head && head !== this.head) || branch !== this.current) return this.reload();
       const raw = this.commentsFile ? await readTextFile(this.commentsFile, { on: this.where.on }).catch(() => null) : null;
-      if ((raw ?? "") !== (this.commentsRaw ?? "")) {
-        await this.loadComments().catch((e) => { this.error = String(e.message ?? e); });
-        cx.notify();
-      }
+      if ((raw ?? "") !== (this.commentsRaw ?? "")) await this.loadComments().catch((e) => this.say(String(e.message ?? e)));
     });
   }
 
   reload(cx) {
-    this.loading = true;
-    cx.spawn(async (cx) => {
+    this.loading = true; this.invalidate();
+    const run = async () => {
       try {
         this.head = (await git(["rev-parse", "HEAD"], this.where)).trim();
         this.current = (await git(["branch", "--show-current"], this.where)).trim();
@@ -264,10 +297,10 @@ export default class Review extends View {
       } catch (e) {
         this.error = String(e.message ?? e);
       } finally {
-        this.loading = false;
-        cx.notify();
+        this.loading = false; this.invalidate();
       }
-    });
+    };
+    if (cx) cx.spawn(run); else return run();
   }
 
   async loadDiff() {
@@ -286,12 +319,15 @@ export default class Review extends View {
     }
     this.longest = longest;
     this.gutterChars = Math.max(3, String(number).length);
-    this.sel = null; this.fileTexts = new Map(); this.heights = []; this.unfolded = new Set();
+    this.sel = null; this.fileTexts = new Map(); this.unfolded = new Set(); this.diffSeq++;
+    this.search.matches = []; this.search.at = -1;
+    if (this.search.query) this.find(this.search.query);
+    this.invalidate({ all: true });
     this.scroll.scroll_to_item(0);
   }
 
   async loadComments() {
-    if (!this.current) { this.comments = []; this.placed = new Map(); return; }
+    if (!this.current) { this.comments = []; this.placed = new Map(); this.threads = new Map(); this.invalidate({ threads: true }); return; }
     const { file, entries } = await listComments(this.where);
     this.commentsFile = file;
     this.commentsRaw = (await readTextFile(file, { on: this.where.on }).catch(() => null)) ?? "";
@@ -313,8 +349,7 @@ export default class Review extends View {
   /** Puts each comment of a file in this view under the line it's about: by its commit when this
    *  view shows that commit's side, else by finding its quoted code in the newer side. */
   async placeComments() {
-    const placed = new Map(), { a, b } = this.view ?? {};
-    const put = (row, c) => placed.set(row, [...(placed.get(row) ?? []), c]);
+    const placed = new Map(), threads = new Map(), { a, b } = this.view ?? {};
     for (const c of this.comments) {
       const file = this.files.find((f) => f.path === c.path);
       if (!file) continue;
@@ -329,13 +364,15 @@ export default class Review extends View {
       }
       const row = line === null ? -1 : this.anchorRow(c.path, side, line);
       if (row < 0 && !note) note = `On line ${line}, which this diff doesn't show.`;
-      put(row < 0 ? file.row : row, { ...c, note });
+      const at = row < 0 ? file.row : row;
+      placed.set(at, [...(placed.get(at) ?? []), c.id]);
+      threads.set(c.id, { ...c, note, row: at });
     }
-    this.placed = placed;
-    
+    this.placed = placed; this.threads = threads;
+    this.invalidate({ threads: true });
   }
 
-  // -- Layout: one block per file; the diff scrolls natively --
+  // -- The parts of the diff --
 
   metrics(size) {
     const char = charWidth(size), gutter = Math.ceil(this.gutterChars * char) + 12;
@@ -344,55 +381,174 @@ export default class Review extends View {
     return { size, char, gutter, gutters, card, row: rowHeight(size) };
   }
 
-  /** Where file block `i` starts, from the heights the blocks last reported. */
-  blockTop(i) {
+  /** The parts in order: { key, kind, file, start, end, folded?, id? }. */
+  partList() {
+    const list = [], composerAt = this.sel ? this.anchorRow(this.sel.path, this.sel.side, this.sel.last) : -1;
+    this.files.forEach((f, i) => {
+      const end = this.files[i + 1]?.row ?? this.base.length;
+      if (end - f.row > FOLD_ROWS && !this.unfolded.has(f.path)) {
+        list.push({ key: `${this.diffSeq}:${f.row}:folded`, kind: "chunk", file: f, start: f.row, end: f.row + 1, folded: end - f.row - 1 });
+        return;
+      }
+      let start = f.row;
+      for (let k = f.row; k < end; k++) {
+        const after = [...(this.placed.get(k) ?? []).map((id) => ({ key: `t:${id}`, kind: "thread", file: f, id }))];
+        if (k === composerAt) after.push({ key: "composer", kind: "composer", file: f });
+        if (k + 1 - start >= CHUNK || after.length || k === end - 1) {
+          list.push({ key: `${this.diffSeq}:${start}-${k + 1}`, kind: "chunk", file: f, start, end: k + 1 });
+          list.push(...after);
+          start = k + 1;
+        }
+      }
+    });
+    return list;
+  }
+
+  /** Makes the nested views for the current parts, reusing those whose key stays. */
+  rebuild(cx) {
+    const redraw = this.redraw ?? { all: false, files: new Set(), threads: false };
+    this.dirty = false; this.redraw = null;
+    const parts = this.partList(), keep = new Set(parts.map((p) => p.key));
+    for (const [key, entity] of this.entities) if (!keep.has(key)) { entity.release(); this.entities.delete(key); this.heights.delete(key); }
+    for (const part of parts) {
+      const props = { owner: this.key, key: part.key, id: part.id };
+      const existing = this.entities.get(part.key);
+      if (!existing) {
+        this.entities.set(part.key, cx.new(part.kind === "chunk" ? Chunk : part.kind === "thread" ? Thread : Composer, props));
+      } else if (redraw.all || part.kind === "composer" || (part.kind === "thread" && redraw.threads) || redraw.files.has(part.file.path)) {
+        existing.set_props({ ...props, v: ++this.seq });
+      }
+      part.entity = this.entities.get(part.key);
+    }
+    this.parts = parts;
+    this.partByKey = new Map(parts.map((p) => [p.key, p]));
+  }
+
+  partHeight(part) {
+    if (part.kind === "chunk") return (part.end - part.start) * this.m.row + (part.folded ? this.m.row * 2 : 0);
+    return this.heights.get(part.key) ?? 120;
+  }
+
+  /** The part's distance from the top of the diff. */
+  partTop(index) {
     let y = 0;
-    for (let k = 0; k < i; k++) y += this.heights[k] ?? 0;
+    for (let k = 0; k < index; k++) y += this.partHeight(this.parts[k]);
     return y;
   }
 
   /** The file whose part of the diff is at the top, and whether its header scrolled away. */
   topFile() {
     const y = this.scroll.offset().y;
-    let found = null, top = 0;
-    for (let i = 0; i < this.files.length; i++) {
+    let top = 0, found = null;
+    for (const part of this.parts) {
       if (top > y + 1) break;
-      found = { file: this.files[i], sticky: top < y - 1 };
-      top += this.heights[i] ?? 0;
+      if (part.kind === "chunk" && part.start === part.file.row) found = { file: part.file, sticky: top < y - 1 };
+      top += this.partHeight(part);
     }
     return found;
   }
 
-  /** Puts file `i` at the top. scroll_to_item only scrolls as far as needed, so a file further
-   *  down would stop at the bottom edge: go to the end first, then back up to the file. */
-  jumpTo(i, cx) {
-    if (this.blockTop(i) > this.scroll.offset().y + 1) {
-      this.scroll.scroll_to_item(this.files.length - 1);
-      cx.timer.after(40, (cx) => { this.scroll.scroll_to_item(i); cx.notify(); });
+  /** Puts part `index` at the top. scroll_to_item only scrolls as far as needed, so a part further
+   *  down would stop at the bottom edge: go to the end first, then back up to it. */
+  jumpTo(index, cx) {
+    if (index < 0 || index >= this.parts.length) return;
+    if (this.partTop(index) > this.scroll.offset().y + 1) {
+      this.scroll.scroll_to_item(this.parts.length - 1);
+      cx.timer.after(40, (cx) => { this.scroll.scroll_to_item(index); cx.notify(); });
     } else {
-      this.scroll.scroll_to_item(i);
+      this.scroll.scroll_to_item(index);
     }
+  }
+
+  /** The part that shows base row `row`. */
+  partOfRow(row) {
+    return this.parts.findIndex((p) => p.kind === "chunk" && row >= p.start && row < p.end);
+  }
+
+  unfold(path) { this.unfolded.add(path); this.invalidate({ files: [path] }); }
+
+  // -- Moving through comments and search matches --
+
+  /** The next (by 1) or previous (by -1) thread from the scroll position. */
+  stepThread(by, cx) {
+    const y = this.scroll.offset().y, list = [];
+    let top = 0;
+    this.parts.forEach((p, i) => { if (p.kind === "thread") list.push({ i, top, id: p.id }); top += this.partHeight(p); });
+    if (!list.length) return;
+    const next = by > 0 ? list.find((x) => x.top > y + 2) ?? list[0] : [...list].reverse().find((x) => x.top < y - 2) ?? list[list.length - 1];
+    this.currentThread = next.id;
+    this.invalidate({ threads: true });
+    this.jumpTo(next.i, cx);
+  }
+
+  openSearch(cx) {
+    this.search.open = true;
+    this.invalidate();
+    cx.notify();
+    cx.timer.after(40, () => this.searchInput.focus());
+  }
+
+  closeSearch(cx) {
+    const files = this.matchFiles();
+    this.search = { open: false, query: "", matches: [], at: -1 };
+    this.searchInput.set_value(""); this.searchInput.blur(); this.handle.focus();
+    this.invalidate({ files });
+    cx.notify();
+  }
+
+  matchFiles() {
+    return [...new Set(this.search.matches.map((k) => this.base[k]?.file?.path))];
+  }
+
+  /** Finds the query in the diff's lines and goes to the first match from the top. */
+  find(query, cx) {
+    const before = this.matchFiles(), q = query.trim().toLowerCase();
+    this.search.query = query;
+    this.search.matches = q ? this.base.flatMap((r, k) => (r.text && r.kind !== "@" && r.text.toLowerCase().includes(q) ? [k] : [])) : [];
+    this.search.set = new Set(this.search.matches);
+    this.search.at = -1;
+    this.invalidate({ files: [...before, ...this.matchFiles()] });
+    if (cx && this.search.matches.length) this.step(1, cx);
+  }
+
+  step(by, cx) {
+    const s = this.search, n = s.matches.length;
+    if (!n) return;
+    const was = s.matches[s.at];
+    s.at = s.at < 0 ? 0 : (s.at + by + n) % n;
+    const row = s.matches[s.at], path = this.base[row].file.path;
+    if (!this.unfolded.has(path)) this.unfolded.add(path);
+    this.invalidate({ files: [path, this.base[was]?.file?.path] });
+    // The parts change with the unfolding: jump once they're rebuilt.
+    cx.timer.after(70, (cx) => { this.jumpTo(this.partOfRow(row), cx); cx.notify(); });
+    cx.notify();
   }
 
   // -- Writing comments --
 
-  /** A click on a line's numbers: comment on it; shift-click extends the lines of the open box. */
-  pick(r, extend, cx) {
-    if (!"+- ".includes(r.kind) || !r.kind) return;
-    if (this.cannotComment()) { this.note = this.cannotComment(); cx.notify(); return; }
+  /** A press on a line's numbers: comment on it; with shift, extend the lines of the open box. */
+  pick(row, extend) {
+    const r = this.base[row];
+    if (!r || !r.kind || !"+- ".includes(r.kind)) return;
+    if (this.blocked()) return this.say(this.blocked());
     const side = r.kind === "-" ? "old" : "new", line = side === "old" ? r.old : r.new, path = r.file.path;
+    const before = this.sel?.path;
     if (extend && this.sel && this.sel.path === path && this.sel.side === side) {
       this.sel = { ...this.sel, first: Math.min(this.sel.first, line), last: Math.max(this.sel.last, line) };
     } else {
       this.sel = { path, side, first: line, last: line };
     }
-    this.note = null; this.replyTo = null;
-    
-    cx.notify();
-    cx.timer.after(60, () => this.draft.focus());
+    this.note = null;
+    this.invalidate({ files: [before, path] });
   }
 
-  cannotComment() {
+  cancel() {
+    const path = this.sel?.path;
+    this.sel = null;
+    this.invalidate({ files: [path] });
+  }
+
+  blocked() {
     if (!this.current) return "The checkout is on a detached HEAD: check out the branch to comment on it.";
     if (this.branch && this.current !== this.branch) return `The checkout is on ${this.current} now, not ${this.branch}.`;
     return null;
@@ -401,8 +557,8 @@ export default class Review extends View {
   /** Runs a comments.py command, then shows the comments as the file has them now. */
   act(args, cx, after) {
     if (this.busy) return;
-    this.busy = true; this.note = null;
-    cx.spawn(async (cx) => {
+    this.busy = true; this.note = null; this.invalidate();
+    cx.spawn(async () => {
       try {
         await cli(args, this.where);
         after?.();
@@ -410,51 +566,20 @@ export default class Review extends View {
       } catch (e) {
         this.note = String(e.message ?? e);
       } finally {
-        this.busy = false;
-        cx.notify();
+        this.busy = false; this.invalidate();
       }
     });
-    cx.notify();
   }
 
-  save(cx) {
-    const text = this.draft.value().trim(), sel = this.sel;
-    if (!sel || !text) return;
+  save(text, kind, cx, done) {
+    const sel = this.sel;
+    if (!sel) return;
     const commit = sel.side === "new" ? this.view.b : this.view.a;
     const lines = sel.first === sel.last ? String(sel.first) : `${sel.first}-${sel.last}`;
-    this.act(["add", this.kind, sel.path, lines, "--commit", commit, text], cx, () => {
-      this.sel = null; this.draft.set_value(""); 
-    });
-  }
-
-  cancel(cx) {
-    this.sel = null; this.draft.blur(); cx.notify();
-  }
-
-  reply(c, cx) {
-    const text = this.replyDraft.value().trim();
-    if (!text) return;
-    this.act(["reply", String(c.id), "open", text, "--by", this.me ?? "Reviewer"], cx, () => {
-      this.replyTo = null; this.replyDraft.set_value(""); 
-    });
+    this.act(["add", kind, sel.path, lines, "--commit", commit, text], cx, () => { done(); this.cancel(); });
   }
 
   // -- Drawing --
-
-  button(id, label, t, on_click, { solid = false, color = null } = {}) {
-    return div().id(id).h(26).px(10).flex().items_center().flex_none().rounded(6).cursor_pointer().text_size(12)
-      .when(solid, (e) => e.bg(t.solid).text_color(t.solid_foreground))
-      .when(!solid, (e) => e.border_1().border_color(t.border).text_color(color ?? t.foreground).hover((s) => s.bg(t.hover)))
-      .on_click(on_click).child(label);
-  }
-
-  badge(text, color) {
-    return div().px(6).rounded(4).flex_none().bg(color + "33").text_color(color).text_size(11).font_semibold().child(text);
-  }
-
-  statusColor(t, status) {
-    return status === "resolved" ? t.ansi2 : status === "answered" ? t.ansi4 : t.ansi3;
-  }
 
   fileHeader(f, t, m, sticky) {
     const parts = f.path.split("/"), name = parts.pop();
@@ -462,110 +587,29 @@ export default class Review extends View {
     return h_flex().w_full().h(m.row).flex_none().px(10).gap(8).items_center().bg(t.raised).border_t(1).border_color(t.border)
       .when(sticky, (e) => e.border_b(1).shadow_md())
       .text_size(12)
-      .child(div().px(5).rounded(4).bg(statusColor(t, f.status) + "33").text_color(statusColor(t, f.status)).font_semibold().child(f.status))
+      .child(div().px(5).rounded(4).bg(fileColor(t, f.status) + "33").text_color(fileColor(t, f.status)).font_semibold().child(f.status))
       .child(h_flex().child(div().text_color(t.muted).child(parts.length ? parts.join("/") + "/" : "")).child(div().font_semibold().child(name)))
       .child(div().text_color(t.ansi2).child(`+${f.add}`)).child(div().text_color(t.ansi1).child(`−${f.del}`))
-      .when(open > 0, (e) => e.child(this.badge(plural(open, "open comment"), t.ansi3)));
+      .when(open > 0, (e) => e.child(badge(plural(open, "open comment"), t.ansi3)));
   }
 
-  diffRow(r, i, t, m) {
+  /** One diff row, drawn by a Chunk (no handlers: the chunk takes the presses). */
+  lineRow(r, k, t, m) {
     if (r.kind === "file") return this.fileHeader(r.file, t, m, false);
-    if (r.kind === "@") return div().w_full().h(m.row).flex_none().px(10).truncate().bg(t.ansi4 + "1f").text_color(t.ansi4).child(r.text);
+    const found = this.search.set?.has(k), current = found && this.search.matches[this.search.at] === k;
+    const mark = (e) => e.when(Boolean(found), (x) => x.bg(t.ansi3 + (current ? "77" : "33")));
+    if (r.kind === "@") return mark(div().w_full().h(m.row).flex_none().px(10).truncate().bg(t.ansi4 + "1f").text_color(t.ansi4)).child(r.text);
     // Added and removed lines as in GitLab: a tinted line, a stronger tint behind the numbers.
     const tint = r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : null;
     const s = this.sel, side = r.kind === "-" ? "old" : "new", line = side === "old" ? r.old : r.new;
     const selected = s && r.kind && r.file?.path === s.path && s.side === side && line >= s.first && line <= s.last;
     const number = (n) => div().w(m.gutter).flex_none().pr(6).text_right().text_color(tint ?? t.muted).child(n === undefined ? "" : String(n));
     return h_flex().w_full().h(m.row).flex_none().when(Boolean(tint), (e) => e.bg(tint + "26")).when(Boolean(selected), (e) => e.bg(t.accent + "40"))
-      .child(h_flex().id(`ln-${i}`).flex_none().h_full().items_center().when(Boolean(tint), (e) => e.bg(tint + "33"))
-        .when(Boolean(selected), (e) => e.bg(t.accent + "66"))
-        .when(Boolean(r.kind), (e) => e.cursor_pointer().hover((st) => st.bg(t.accent + "55")).on_click((ev, cx) => this.pick(r, ev.modifiers.shift, cx)))
+      .child(h_flex().flex_none().h_full().items_center().when(Boolean(r.kind), (e) => e.cursor_pointer())
+        .when(Boolean(tint), (e) => e.bg(tint + "33")).when(Boolean(selected), (e) => e.bg(t.accent + "66"))
         .child(number(r.old)).child(number(r.new)))
       .child(div().w(18).flex_none().pl(4).text_color(tint ?? t.dim).child(tint ? r.kind : ""))
-      .child(div().flex_1().min_w(0).truncate().text_color(r.kind === "" ? t.muted : t.foreground).child(r.text));
-  }
-
-  threadRow(c, t, m) {
-    const color = this.statusColor(t, c.status), replying = this.replyTo === c.id;
-    const lines = c.first === c.last ? `line ${c.first}` : `lines ${c.first}–${c.last}`;
-    const text = (value, el = div()) => el.w_full().child(value || " ");
-    return div().w_full().flex_none().py(6).pl(m.gutters).pr(20)
-      .child(v_flex().w(m.card).rounded(8).border_1().border_color(t.border).border_l(3).bg(t.popover).px(12).py(10).gap(4)
-        .child(h_flex().h(24).flex_none().gap(8).items_center()
-          .child(div().font_semibold().child(`#${c.id}`))
-          .child(this.badge(KINDS[c.kind] ?? c.kind, c.kind === "change" ? t.ansi5 : t.ansi6))
-          .child(this.badge(c.status, color))
-          .child(div().text_size(11).text_color(t.muted).child(lines)))
-        .when(Boolean(c.note), (e) => e.child(text(c.note, div().text_color(t.ansi3)))
-          .child(v_flex().px(8).py(4).rounded(4).bg(t.surface).children(c.code.split("\n").slice(0, 4).map((l) => text(l, div().truncate().text_color(t.muted))))))
-        .child(text(c.comment))
-        .children(c.replies.map((rep) => v_flex().pt(6).flex_none()
-          .child(div().font_semibold().text_color(rep.by === "Claude" ? t.accent : t.foreground).child(`${rep.by}:`))
-          .child(text(rep.text))))
-        .child(replying
-          ? v_flex().pt(8).gap(6).flex_none()
-            .child(div().on_key_down((e, cx) => {
-              if (e.key === "escape") { this.replyTo = null; this.replyDraft.blur(); }
-              else if (e.key === "enter" && (e.modifiers.control || e.modifiers.platform)) this.reply(c, cx);
-              else return;
-              cx.stop_propagation(); cx.notify();
-            }).child(Textarea.new(this.replyDraft)))
-            .child(h_flex().h(32).gap(8).items_center()
-              .child(this.button(`send-${c.id}`, this.busy ? "Saving…" : "Reply", t, (_e, cx) => this.reply(c, cx), { solid: true }))
-              .child(this.button(`cancel-${c.id}`, "Cancel", t, (_e, cx) => { this.replyTo = null; this.replyDraft.blur(); cx.notify(); }))
-              .child(div().text_size(11).text_color(t.muted).child("Ctrl+Enter replies · Esc cancels")))
-          : h_flex().pt(6).h(32).flex_none().gap(8).items_center()
-            .child(this.button(`reply-${c.id}`, "Reply", t, (_e, cx) => {
-              if (this.cannotComment()) { this.note = this.cannotComment(); cx.notify(); return; }
-              this.replyTo = c.id; this.sel = null; this.replyDraft.set_value(""); cx.notify();
-              cx.timer.after(60, () => this.replyDraft.focus());
-            }))
-            .child(c.status === "open"
-              ? this.button(`resolve-${c.id}`, "Resolve", t, (_e, cx) => this.act(["status", String(c.id), "resolved"], cx), { color: t.ansi2 })
-              : this.button(`reopen-${c.id}`, "Reopen", t, (_e, cx) => this.act(["status", String(c.id), "open"], cx), { color: t.ansi3 }))));
-  }
-
-  composerRow(t, m) {
-    const s = this.sel, lines = s.first === s.last ? `line ${s.first}` : `lines ${s.first}–${s.last}`;
-    const kind = (k) => div().id(`kind-${k}`).h(24).px(9).flex().items_center().rounded(6).cursor_pointer().text_size(12)
-      .when(this.kind === k, (e) => e.bg(t.accent + "40").text_color(t.foreground).font_semibold())
-      .when(this.kind !== k, (e) => e.text_color(t.muted).hover((st) => st.bg(t.hover)))
-      .on_click((_e, cx) => { this.kind = k; cx.notify(); }).child(KINDS[k]);
-    return div().w_full().flex_none().py(6).pl(m.gutters).pr(20)
-      .child(v_flex().w(m.card).rounded(8).border_1().border_color(t.accent).bg(t.popover).px(12).py(10).gap(6)
-        .on_key_down((e, cx) => {
-          if (e.key === "escape") this.cancel(cx);
-          else if (e.key === "enter" && (e.modifiers.control || e.modifiers.platform)) this.save(cx);
-          else return;
-          cx.stop_propagation();
-        })
-        .child(h_flex().h(24).flex_none().gap(6).items_center()
-          .child(div().font_semibold().child(`Comment on ${lines}${s.side === "old" ? " (removed)" : ""}`))
-          .child(div().flex_1()).child(kind("change")).child(kind("question")))
-        .child(div().flex_none().child(Textarea.new(this.draft)))
-        .child(h_flex().h(32).flex_none().gap(8).items_center()
-          .child(this.button("save-comment", this.busy ? "Saving…" : "Save", t, (_e, cx) => this.save(cx), { solid: true }))
-          .child(this.button("cancel-comment", "Cancel", t, (_e, cx) => this.cancel(cx)))
-          .child(div().text_size(11).text_color(t.muted).child("Shift-click a line number to extend · Ctrl+Enter saves · Esc cancels"))));
-  }
-
-  /** A file's header, its lines, and under them their threads and the open comment box. */
-  fileBlock(f, i, t, m, width) {
-    const end = this.files[i + 1]?.row ?? this.base.length;
-    const folded = end - f.row > FOLD_ROWS && !this.unfolded.has(f.path);
-    const composerAt = this.sel?.path === f.path ? this.anchorRow(this.sel.path, this.sel.side, this.sel.last) : -1;
-    const rows = [];
-    for (let k = f.row; k < (folded ? f.row + 1 : end); k++) {
-      rows.push(this.diffRow(this.base[k], k, t, m));
-      for (const c of this.placed.get(k) ?? []) rows.push(this.threadRow(c, t, m));
-      if (k === composerAt) rows.push(this.composerRow(t, m));
-    }
-    return v_flex().id(`file-${i}`).flex_none().min_w(width)
-      .on_size_change((s, cx) => { this.heights[i] = s.height / (settings().zoom ?? 1); })
-      .children(rows)
-      .when(folded, (e) => e.child(h_flex().h(m.row * 2).px(14).gap(10).items_center().text_color(t.muted)
-        .child(`${end - f.row - 1} diff lines, folded to keep the review quick.`)
-        .child(this.button(`unfold-${i}`, "Show them", t, (_e, cx) => { this.unfolded.add(f.path); cx.notify(); }))));
+      .child(mark(div().flex_1().min_w(0).truncate().text_color(r.kind === "" ? t.muted : t.foreground)).child(r.text));
   }
 
   sideRow(id, selected, t, on_click, ...children) {
@@ -573,14 +617,27 @@ export default class Review extends View {
       .when(selected, (e) => e.bg(t.accent + "33")).hover((s) => s.bg(selected ? t.accent + "40" : t.hover)).on_click(on_click).children(children);
   }
 
+  show(sha, cx) {
+    if (this.shown === sha) return;
+    this.shown = sha; this.loading = true;
+    cx.spawn(async () => {
+      try { await this.loadDiff(); await this.placeComments(); this.error = null; }
+      catch (e) { this.error = String(e.message ?? e); }
+      finally { this.loading = false; this.invalidate(); }
+    });
+    cx.notify();
+  }
+
   renderTab(t) {
     const size = settings().font_size ?? 13;
     if (!this.where.cwd || !this.from) return div().size_full().p(16).bg(t.background).text_color(t.dim).child("Open a review from the palette: Review changes.");
     const m = this.metrics(size), width = Math.max(300, this.longest * m.char + m.gutters + 30, m.gutters + m.card + 30);
+    if (JSON.stringify(m) !== JSON.stringify(this.m) || width !== this.width) { this.m = m; this.width = width; this.invalidate({ all: true }); }
     const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const moved = this.current !== undefined && this.branch && this.current !== this.branch;
     const open = this.comments.filter((c) => c.status === "open").length;
-    this.stuck = this.topFile();
+    const threadCount = this.parts.filter((p) => p.kind === "thread").length;
+    this.stuck = this.parts.length ? this.topFile() : null;
 
     const commits = v_flex().gap(1)
       .child(this.sideRow("all", this.shown === null, t, (_e, cx) => this.show(null, cx),
@@ -593,27 +650,55 @@ export default class Review extends View {
     const files = v_flex().gap(1).children(this.files.map((f) => {
       const parts = f.path.split("/"), name = parts.pop();
       const count = this.comments.filter((c) => c.path === f.path && c.status === "open").length;
-      return this.sideRow(`f-${f.path}`, this.stuck?.file === f, t, (_e, cx) => { this.jumpTo(this.files.indexOf(f), cx); cx.notify(); },
-        div().w(12).flex_none().text_size(11).font_semibold().text_color(statusColor(t, f.status)).child(f.status),
+      return this.sideRow(`f-${f.path}`, this.stuck?.file === f, t, (_e, cx) => { this.jumpTo(this.parts.findIndex((p) => p.file === f), cx); cx.notify(); },
+        div().w(12).flex_none().text_size(11).font_semibold().text_color(fileColor(t, f.status)).child(f.status),
         v_flex().flex_1().min_w(0).child(div().truncate().child(name))
           .when(parts.length > 0, (e) => e.child(div().truncate().text_size(11).text_color(t.muted).child(parts.join("/")))),
-        ...(count ? [this.badge(String(count), t.ansi3)] : []),
+        ...(count ? [badge(String(count), t.ansi3)] : []),
         div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.add}`), div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.del}`));
     }));
     const heading = (text) => div().px(8).pt(10).pb(4).text_size(11).font_semibold().text_color(t.foreground).child(text.toUpperCase());
-    const notice = this.note || this.error;
+    const notice = this.note || this.error, s = this.search;
+    const icon = (id, label, on_click) => div().id(id).w(26).h(26).flex().items_center().justify_center().rounded(6).border_1().border_color(t.border)
+      .cursor_pointer().hover((st) => st.bg(t.hover)).on_click(on_click).child(label);
 
     return v_flex().id("review").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+      .track_focus(this.handle)
+      .on_mouse_down("left", () => this.handle.focus())
+      .on_key_down((e, cx) => {
+        if (e.key === "f" && (e.modifiers.control || e.modifiers.platform)) this.openSearch(cx);
+        else if (e.key === "escape" && s.open) this.closeSearch(cx);
+        else return;
+        cx.stop_propagation();
+      })
       .child(h_flex().h(40).flex_none().px(14).gap(10).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child(repoName(this.where.cwd)))
         .child(div().px(7).py(1).rounded(5).bg(t.accent + "33").text_color(t.accent).font_semibold().child(this.branch || "detached HEAD"))
         .child(div().text_color(t.muted).child(`${plural(this.commits.length, "commit")} since ${short(this.from)}`))
         .child(div().text_color(t.ansi2).font_semibold().child(`+${add}`)).child(div().text_color(t.ansi1).font_semibold().child(`−${del}`))
-        .when(open > 0, (e) => e.child(this.badge(plural(open, "open comment"), t.ansi3)))
+        .when(open > 0, (e) => e.child(badge(plural(open, "open comment"), t.ansi3)))
         .child(div().flex_1())
         .when(this.loading || this.busy, (e) => e.child(div().text_size(11).text_color(t.muted).child(this.busy ? "Saving…" : "Loading…")))
-        .child(div().id("refresh").px(8).py(3).rounded(6).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+        .when(threadCount > 0, (e) => e.child(h_flex().gap(4).items_center()
+          .child(div().text_size(11).text_color(t.muted).child(plural(threadCount, "comment")))
+          .child(icon("prev-comment", "↑", (_e, cx) => this.stepThread(-1, cx)))
+          .child(icon("next-comment", "↓", (_e, cx) => this.stepThread(1, cx)))))
+        .child(icon("find", "⌕", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx))))
+        .child(div().id("refresh").px(8).py(3).rounded(6).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer().hover((st) => st.bg(t.hover))
           .on_click((_e, cx) => this.reload(cx)).child("Refresh")))
+      .when(s.open, (e) => e.child(h_flex().h(38).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
+        .child(div().w(320).h(28).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_key_down((ev, cx) => {
+            if (ev.key === "enter" && ev.modifiers.shift) { this.step(-1, cx); cx.stop_propagation(); }
+            else if (ev.key === "escape") { this.closeSearch(cx); cx.stop_propagation(); }
+          })
+          .child(Input.new(this.searchInput).h_full().text_size(12).text_color(t.foreground)))
+        .child(div().text_size(11).text_color(s.matches.length || !s.query ? t.muted : t.ansi1)
+          .child(s.query ? (s.matches.length ? `${s.at + 1} of ${s.matches.length}` : "No matches") : ""))
+        .child(icon("prev-match", "↑", (_e, cx) => this.step(-1, cx)))
+        .child(icon("next-match", "↓", (_e, cx) => this.step(1, cx)))
+        .child(div().text_size(11).text_color(t.muted).child("Enter next · Shift+Enter previous · Esc closes"))))
       .when(moved, (e) => e.child(div().px(14).py(4).text_size(11).text_color(t.blocked).bg(t.surface)
         .child(`The checkout is now on ${this.current || "a detached HEAD"}: this shows its commits, not ${this.branch}'s.`)))
       .when(Boolean(notice), (e) => e.child(div().px(14).py(4).text_size(11).text_color(t.ansi1).child(notice)))
@@ -624,31 +709,27 @@ export default class Review extends View {
             .child(heading(this.shown ? "Files in this commit" : "Files")).child(files))
           .child(Scrollbar.vertical("review-side").absolute().inset_0()))
         .child(div().id("review-diff-area").flex_1().min_w(0).h_full().relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
-          .on_size_change((s, cx) => {
-            const w = s.width / (settings().zoom ?? 1);
+          .on_size_change((sz, cx) => {
+            const w = sz.width / (settings().zoom ?? 1);
             if (Math.abs(w - this.diffWidth) > 1) { this.diffWidth = w; cx.notify(); }
           })
-          .child(v_flex().id("review-diff").size_full().overflow_scroll().track_scroll(this.scroll)
-            .children(this.files.map((f, i) => this.fileBlock(f, i, t, m, width))))
+          .child(v_flex().id("review-diff").size_full().overflow_scroll().track_scroll(this.scroll).children(this.parts.map((p) => p.entity)))
           .child(Scrollbar.new("review-diff").absolute().inset_0())
           .when(Boolean(this.stuck?.sticky), (e) => e.child(div().absolute().top(0).left(0).right(0).child(this.fileHeader(this.stuck.file, t, m, true))))
           .when(!this.files.length && !this.loading, (e) => e.child(div().absolute().top(10).px(14).text_color(t.dim).child("No changes.")))
           .when(this.limited, (e) => e.child(div().absolute().bottom(6).right(16).text_size(11).text_color(t.dim).child(`Showing the first ${MAX_ROWS} lines`)))));
   }
 
-  show(sha, cx) {
-    if (this.shown === sha) return;
-    this.shown = sha; this.loading = true;
-    cx.spawn(async (cx) => {
-      try { await this.loadDiff(); await this.placeComments(); this.error = null; }
-      catch (e) { this.error = String(e.message ?? e); }
-      finally { this.loading = false; cx.notify(); }
-    });
-    cx.notify();
-  }
-
   render() {
-    const t = theme();
-    return props()?.overlay ? this.renderDialog(t) : this.renderTab(t);
+    const t = theme(), start = now();
+    try {
+      return props()?.overlay ? this.renderDialog(t) : this.renderTab(t);
+    } catch (e) {
+      perfLog(`ERROR ${e.message}\n${e.stack}`);
+      throw e;
+    } finally {
+      const ms = now() - start;
+      if (ms > 30) perfLog(`slow redraw: ${ms.toFixed(1)} ms, ${this.parts?.length ?? 0} parts`);
+    }
   }
 }

@@ -1,0 +1,160 @@
+// The pieces of the diff, each a nested view that redraws on its own: a chunk of diff lines, a
+// comment thread, and the box to write a new comment. Typing in a box then redraws that box only,
+// not the whole diff. They draw from their review tab's data (OWNERS) and call its methods; the
+// tab tells a piece to redraw by giving it new props (a higher `v`).
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, Textarea, TextareaState } from "gpui-base";
+import { settings, theme } from "herdr";
+import { KINDS } from "./comments.js";
+
+/** Each open review tab by its key. */
+export const OWNERS = new Map();
+
+export const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+export const fileColor = (t, status) => (status === "A" ? t.ansi2 : status === "D" ? t.ansi1 : t.ansi3);
+export const commentColor = (t, status) => (status === "resolved" ? t.ansi2 : status === "answered" ? t.ansi4 : t.ansi3);
+
+export function badge(text, color) {
+  return div().px(6).rounded(4).flex_none().bg(color + "33").text_color(color).text_size(11).font_semibold().child(text);
+}
+
+export function button(id, label, t, on_click, { solid = false, color = null } = {}) {
+  return div().id(id).h(26).px(10).flex().items_center().flex_none().rounded(6).cursor_pointer().text_size(12)
+    .when(solid, (e) => e.bg(t.solid).text_color(t.solid_foreground))
+    .when(!solid, (e) => e.border_1().border_color(t.border).text_color(color ?? t.foreground).hover((s) => s.bg(t.hover)))
+    .on_click(on_click).child(label);
+}
+
+const zoom = () => settings().zoom ?? 1;
+// A text field keeps its clicks: the tab focuses itself on a press for Ctrl+F otherwise.
+const field = (el) => div().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(el);
+
+class Part extends View {
+  init(p) { this.p = p; }
+  update(p) { this.p = p; }
+  get owner() { return OWNERS.get(this.p?.owner); }
+}
+
+/** Diff lines [start, end) of one file; a press on a line's numbers comments on it. */
+export class Chunk extends Part {
+  render() {
+    const o = this.owner, part = o?.partByKey.get(this.p.key);
+    if (!part) return div();
+    const t = theme(), m = o.m, rows = [];
+    for (let k = part.start; k < part.end; k++) rows.push(o.lineRow(o.base[k], k, t, m));
+    return v_flex().id("chunk").w_full().min_w(o.width)
+      .on_mouse_down("left", (e, cx) => {
+        const x = (e.local_position?.x ?? Infinity) / zoom(), y = (e.local_position?.y ?? -1) / zoom();
+        if (x > m.gutters || y < 0) return;
+        const k = part.start + Math.floor(y / m.row);
+        if (k < part.end) o.pick(k, e.modifiers.shift);
+      })
+      .children(rows)
+      .when(Boolean(part.folded), (e) => e.child(h_flex().h(m.row * 2).px(14).gap(10).items_center().text_color(t.muted)
+        .child(`${part.folded} diff lines, folded to keep the review quick.`)
+        .child(button("unfold", "Show them", t, () => o.unfold(part.file.path)))));
+  }
+}
+
+/** One comment with its replies, Reply, and Resolve or Reopen. */
+export class Thread extends Part {
+  init(p) {
+    super.init(p);
+    this.draft = TextareaState.new({ placeholder: "Your reply", rows: 3 });
+    this.replying = false;
+  }
+
+  send(cx) {
+    const text = this.draft.value().trim(), c = this.owner?.threads.get(this.p.id);
+    if (!text || !c) return;
+    this.owner.act(["reply", String(c.id), "open", text, "--by", this.owner.me ?? "Reviewer"], cx, () => {
+      this.replying = false; this.draft.set_value("");
+    });
+  }
+
+  render() {
+    const o = this.owner, c = o?.threads.get(this.p.id);
+    if (!c) return div();
+    const t = theme(), m = o.m, color = commentColor(t, c.status);
+    const lines = c.first === c.last ? `line ${c.first}` : `lines ${c.first}–${c.last}`;
+    const current = o.currentThread === c.id;
+    return div().id("thread").w_full().min_w(o.width).flex_none().py(6).pl(m.gutters).pr(20)
+      .on_size_change((s) => o.heights.set(this.p.key, s.height / zoom()))
+      .child(v_flex().w(m.card).rounded(8).border_1().border_color(current ? t.accent : t.border).bg(t.popover).px(12).py(10).gap(4)
+        .child(h_flex().h(24).flex_none().gap(8).items_center()
+          .child(div().w(3).h(16).rounded(2).bg(color))
+          .child(div().font_semibold().child(`#${c.id}`))
+          .child(badge(KINDS[c.kind] ?? c.kind, c.kind === "change" ? t.ansi5 : t.ansi6))
+          .child(badge(c.status, color))
+          .child(div().text_size(11).text_color(t.muted).child(lines)))
+        .when(Boolean(c.note), (e) => e.child(div().text_color(t.ansi3).child(c.note))
+          .child(v_flex().px(8).py(4).rounded(4).bg(t.surface).children(c.code.split("\n").slice(0, 4).map((l) => div().truncate().text_color(t.muted).child(l || " ")))))
+        .child(div().w_full().child(c.comment || " "))
+        .children(c.replies.map((r) => v_flex().pt(6).flex_none()
+          .child(div().font_semibold().text_color(r.by === "Claude" ? t.accent : t.foreground).child(`${r.by}:`))
+          .child(div().w_full().child(r.text || " "))))
+        .child(this.replying
+          ? v_flex().pt(8).gap(6).flex_none()
+            .child(field(Textarea.new(this.draft)).on_key_down((e, cx) => {
+              if (e.key === "escape") { this.replying = false; this.draft.blur(); }
+              else if (e.key === "enter" && (e.modifiers.control || e.modifiers.platform)) this.send(cx);
+              else return;
+              cx.stop_propagation(); cx.notify();
+            }))
+            .child(h_flex().h(32).gap(8).items_center()
+              .child(button("send", o.busy ? "Saving…" : "Reply", t, (_e, cx) => this.send(cx), { solid: true }))
+              .child(button("cancel", "Cancel", t, (_e, cx) => { this.replying = false; this.draft.blur(); cx.notify(); }))
+              .child(div().text_size(11).text_color(t.muted).child("Ctrl+Enter replies · Esc cancels")))
+          : h_flex().pt(6).h(32).flex_none().gap(8).items_center()
+            .child(button("reply", "Reply", t, (_e, cx) => {
+              if (o.blocked()) return o.say(o.blocked());
+              this.replying = true; cx.notify();
+              cx.timer.after(60, () => this.draft.focus());
+            }))
+            .child(c.status === "open"
+              ? button("resolve", "Resolve", t, (_e, cx) => o.act(["status", String(c.id), "resolved"], cx), { color: t.ansi2 })
+              : button("reopen", "Reopen", t, (_e, cx) => o.act(["status", String(c.id), "open"], cx), { color: t.ansi3 }))));
+  }
+}
+
+/** The box for a new comment on the selected lines. */
+export class Composer extends Part {
+  init(p, cx) {
+    super.init(p);
+    this.draft = TextareaState.new({ placeholder: "Your comment", rows: 4 });
+    this.kind = "change";
+    cx.timer.after(80, () => this.draft.focus());
+  }
+
+  save(cx) {
+    const text = this.draft.value().trim();
+    if (text) this.owner?.save(text, this.kind, cx, () => this.draft.set_value(""));
+  }
+
+  render() {
+    const o = this.owner, s = o?.sel;
+    if (!s) return div();
+    const t = theme(), m = o.m, lines = s.first === s.last ? `line ${s.first}` : `lines ${s.first}–${s.last}`;
+    const kind = (k) => div().id(`kind-${k}`).h(24).px(9).flex().items_center().rounded(6).cursor_pointer().text_size(12)
+      .when(this.kind === k, (e) => e.bg(t.accent + "40").text_color(t.foreground).font_semibold())
+      .when(this.kind !== k, (e) => e.text_color(t.muted).hover((st) => st.bg(t.hover)))
+      .on_click((_e, cx) => { this.kind = k; cx.notify(); }).child(KINDS[k]);
+    return div().id("composer").w_full().min_w(o.width).flex_none().py(6).pl(m.gutters).pr(20)
+      .on_size_change((sz) => o.heights.set(this.p.key, sz.height / zoom()))
+      .child(v_flex().w(m.card).rounded(8).border_1().border_color(t.accent).bg(t.popover).px(12).py(10).gap(6)
+        .on_key_down((e, cx) => {
+          if (e.key === "escape") { this.draft.blur(); o.cancel(); }
+          else if (e.key === "enter" && (e.modifiers.control || e.modifiers.platform)) this.save(cx);
+          else return;
+          cx.stop_propagation();
+        })
+        .child(h_flex().h(24).flex_none().gap(6).items_center()
+          .child(div().font_semibold().child(`Comment on ${lines}${s.side === "old" ? " (removed)" : ""}`))
+          .child(div().flex_1()).child(kind("change")).child(kind("question")))
+        .child(field(Textarea.new(this.draft)))
+        .child(h_flex().h(32).flex_none().gap(8).items_center()
+          .child(button("save", o.busy ? "Saving…" : "Save", t, (_e, cx) => this.save(cx), { solid: true }))
+          .child(button("cancel", "Cancel", t, () => { this.draft.blur(); o.cancel(); }))
+          .child(div().text_size(11).text_color(t.muted).child("Shift-click a line number to extend · Ctrl+Enter saves · Esc cancels"))));
+  }
+}
