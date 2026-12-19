@@ -280,6 +280,8 @@ export default class Review extends View {
   }
 
   /** Rebuilds and redraws now, for what follows a click or a key. */
+  // Only with the tab's own cx (its handlers and timers): from a part's handler the new parts would
+  // belong to that part and the tab wouldn't redraw, leaving it on parts already released.
   now(cx) { if (this.dirty) this.rebuild(cx); cx.notify(); }
 
   say(text) { this.note = text; this.invalidate(); }
@@ -573,7 +575,7 @@ export default class Review extends View {
   // -- Writing comments --
 
   /** A press on a line's numbers: comment on it; with shift, extend the lines of the open box. */
-  pick(row, extend, cx) {
+  pick(row, extend) {
     const r = this.base[row];
     if (!r || !r.kind || !"+- ".includes(r.kind)) return;
     if (this.blocked()) return this.say(this.blocked());
@@ -586,7 +588,6 @@ export default class Review extends View {
     }
     this.note = null;
     this.invalidate({ files: [before, path] });
-    if (cx) this.now(cx);
   }
 
   cancel() {
@@ -605,7 +606,9 @@ export default class Review extends View {
   act(args, cx, after) {
     if (this.busy) return;
     this.busy = true; this.note = null; this.invalidate();
-    cx.spawn(async () => {
+    // Not cx.spawn: cx is often a comment box's, which closes (and would cancel its tasks) when
+    // the comment is saved. Nothing here needs a cx: the tab's timer redraws.
+    (async () => {
       try {
         await cli(args, this.where);
         after?.();
@@ -615,7 +618,7 @@ export default class Review extends View {
       } finally {
         this.busy = false; this.invalidate();
       }
-    });
+    })();
   }
 
   save(text, kind, cx, done) {

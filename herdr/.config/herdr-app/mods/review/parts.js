@@ -85,7 +85,7 @@ export class Chunk extends Part {
         const x = (e.local_position?.x ?? Infinity) / zoom(), y = (e.local_position?.y ?? -1) / zoom();
         if (x > m.gutters || y < 0) return;
         const k = part.start + Math.floor(y / m.row);
-        if (k < part.end) o.pick(k, e.modifiers.shift, cx);
+        if (k < part.end) o.pick(k, e.modifiers.shift); // the tab's timer redraws
       })
       .children(rows)
       .when(lines.length > 0, (e) => e.child(div().absolute().top((from - part.start) * m.row).left(m.gutters + 18)
