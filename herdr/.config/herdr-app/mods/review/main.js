@@ -10,6 +10,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar, TextView } from "gpui-base";
 import { agents, checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, settings, spaces, theme, window } from "herdr";
+import { benchTyping } from "./bench.js";
 import { cli, findCode, listComments } from "./comments.js";
 import { Colorer } from "./highlight.js";
 import { Chunk, Composer, OWNERS, TYPING, Thread, trackTyping, badge, fileColor, mono, plainMd, plural } from "./parts.js";
@@ -225,6 +226,8 @@ export default class Review extends View {
     this.titleInput.on("submit", () => this.saveTitle());
     trackTyping(this.titleInput);
     if (checking() || !this.where.cwd) return;
+    this.bench = p?.bench === "typing";
+    if (this.bench) benchTyping(this, perfLog, cx);
     this.reload(cx);
     cx.spawn(async () => {
       const name = (await git(["config", "user.name"], this.where).catch(() => "")).trim();

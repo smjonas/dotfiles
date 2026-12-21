@@ -285,7 +285,9 @@ export class Composer extends Part {
   init(p, cx) {
     super.init(p);
     this.draft = draftState(this, "Your comment", 4, (cx) => this.save(cx));
-    cx.timer.after(80, () => this.draft.focus());
+    // The benchmark types into it without taking the keyboard.
+    if (this.owner?.bench) this.owner.benchDraft = this.draft;
+    else cx.timer.after(80, () => this.draft.focus());
   }
 
   save(cx) {

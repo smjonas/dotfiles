@@ -27,4 +27,6 @@ Avoid full-screen / high resolution screenshots.
 2. `tab.select` it, run `herdr-app shot`, then select the person's tab again.
 3. Crop the image to the area you changed, and close the test tab.
 
+Typing speed: a tab opened with `"bench": "typing"` in its props benchmarks a comment box once it is selected (see `bench.js`) and logs the numbers to `data/review.log`; select the person's tab again when it logs `bench done`.
+
 Never drive the mouse or keyboard on the real display. Commit in `~/dotfiles`: a title, a short body, and the Co-Authored-By line.
