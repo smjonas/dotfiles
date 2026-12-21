@@ -139,7 +139,8 @@ export class Chunk extends Part {
         if (k >= part.start && k < part.end) o.dragMove(k);
       })
       .child(o.lineRows(part.start, part.end, t, m))
-      .when(lines.length > 0, (e) => e.child(codeBox().text_color(layers ? "#00000000" : t.foreground).child(text)))
+      // A TextView takes only its own text color, not its parent's.
+      .when(lines.length > 0, (e) => e.child(codeBox().child(text.text_color(layers ? "#00000000" : t.foreground))))
       .when(Boolean(layers), (e) => e.children(layers.flatMap((l, g) => (l ? [codeBox().whitespace_nowrap().text_color(colors[g]).child(l)] : []))))
       .when(Boolean(part.folded), (e) => e.child(h_flex().h(m.row * 2).px(14).gap(10).items_center().text_color(t.muted)
         .child(`${part.folded} diff lines, folded to keep the review quick.`)
