@@ -150,8 +150,8 @@ function location(p) {
   };
 }
 
-/** The session's branches, last changed first, and `current`, the one its folder is on now
- *  (see `task branches` in agents-config). Empty where there's no such session or no `task`. */
+/** The session's branches, last changed first, the `folder` it works in now and `current`, that
+ *  folder's branch (see `task branches` in agents-config). Empty where there's no such session or no `task`. */
 async function sessionBranches(where) {
   if (!where.terminal && !where.session) return { branches: [], current: "" };
   const args = ["branches", ...(where.terminal ? ["--terminal", where.terminal] : []), ...(where.session ? ["--session", where.session] : [])];
@@ -1039,16 +1039,22 @@ export default class Review extends View {
   // of the branch checked out where it runs. One such session gets them at once; with several,
   // a list to pick from (the last one picked first); with none, an offer to start one here.
 
-  /** The Claude sessions whose program runs in this checkout (not in a worktree inside it). */
+  /** The Claude sessions working in this checkout (not in a worktree inside it): where their commands
+   *  run, by `task branches` (a `cd` into a worktree moves them, not their program), else where
+   *  their program runs. */
   async sessions() {
-    const root = this.where.cwd.replace(/\/+$/, ""), found = [];
-    for (const a of agents().filter((a) => a.app === "claude-code" || a.program?.key === "claude")) {
+    const root = this.where.cwd.replace(/\/+$/, "");
+    const claudes = agents().filter((a) => a.app === "claude-code" || a.program?.key === "claude");
+    const found = (await Promise.all(claudes.map(async (a) => {
       const r = await exec(`${home()}/.local/bin/hc`, ["get", a.address], { timeout: 5000 }).catch(() => null);
-      let cwd = null;
-      try { const d = JSON.parse(r?.stdout ?? ""); cwd = d.foreground?.cwd ?? d.cwd; } catch { continue; }
+      let d;
+      try { d = JSON.parse(r?.stdout ?? ""); } catch { return null; }
+      const argv = d.foreground?.argv ?? [], resumed = argv.indexOf("--resume");
+      const { folder } = await sessionBranches({ terminal: a.address, session: resumed >= 0 ? argv[resumed + 1] : null, on: this.where.on });
+      const cwd = folder || d.foreground?.cwd || d.cwd;
       const inside = cwd === root || cwd?.startsWith(root + "/");
-      if (inside && !cwd.startsWith(root + "/.claude/worktrees/")) found.push(a);
-    }
+      return inside && !cwd.startsWith(root + "/.claude/worktrees/") ? a : null;
+    }))).filter(Boolean);
     const last = this.targets[this.targetKey()];
     return found.sort((a, b) => (b.address === last) - (a.address === last));
   }
