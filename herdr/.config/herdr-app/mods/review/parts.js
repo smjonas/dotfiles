@@ -5,7 +5,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Textarea, TextareaState, TextView } from "gpui-base";
 import { settings, theme } from "herdr";
-import { KINDS } from "./comments.js";
 
 /** Each open review tab by its key. */
 export const OWNERS = new Map();
@@ -80,14 +79,6 @@ const commentMd = (text) => (text || " ").replace(/\n/g, "  \n");
 // A text field keeps its clicks: the tab focuses itself on a press for Ctrl+F otherwise.
 const field = (el) => div().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(el);
 
-/** Change request / Question, the chosen one in view.kind. */
-function kindPicker(view, t) {
-  const kind = (k) => div().id(`kind-${k}`).h(24).px(9).flex().items_center().rounded(6).cursor_pointer().text_size(12)
-    .when(view.kind === k, (e) => e.bg(t.accent + "40").text_color(t.foreground).font_semibold())
-    .when(view.kind !== k, (e) => e.text_color(t.muted).hover((st) => st.bg(t.hover)))
-    .on_click((_e, cx) => { view.kind = k; cx.notify(); }).child(KINDS[k]);
-  return h_flex().gap(6).items_center().child(kind("change")).child(kind("question"));
-}
 
 class Part extends View {
   init(p) { this.p = p; }
@@ -154,7 +145,7 @@ export class Thread extends Part {
     super.init(p);
     this.draft = draftState(this, "Your reply", 3, (cx) => this.send(cx));
     this.replying = false;
-    // Editing the comment: its own box, holding the comment as written, and its kind.
+    // Editing the comment: its own box, holding the comment as written.
     this.editor = { empty: false };
     this.editDraft = draftState(this.editor, "Your comment", 4, (cx) => this.saveEdit(cx));
     this.editing = false;
@@ -163,7 +154,7 @@ export class Thread extends Part {
   startEdit(c, cx) {
     const o = this.owner;
     if (o.blocked()) return o.say(o.blocked());
-    this.editing = true; this.replying = false; this.kind = c.kind;
+    this.editing = true; this.replying = false;
     this.editDraft.set_value(c.comment); this.editor.empty = !c.comment.trim(); this.unfolded = true;
     cx.notify();
     cx.timer.after(60, () => this.editDraft.focus());
@@ -174,8 +165,8 @@ export class Thread extends Part {
   saveEdit(cx) {
     const text = this.editDraft.value().trim(), c = this.owner?.threads.get(this.p.id);
     if (!text || !c) return;
-    if (text === c.comment.trim() && this.kind === c.kind) return this.stopEdit(cx);
-    this.owner.act(["edit", String(c.id), "--kind", this.kind, text], cx, () => { this.editing = false; });
+    if (text === c.comment.trim()) return this.stopEdit(cx);
+    this.owner.act(["edit", String(c.id), text], cx, () => { this.editing = false; });
   }
 
   send(cx) {
@@ -211,7 +202,6 @@ export class Thread extends Part {
     const head = h_flex().h(24).flex_none().gap(8).items_center()
       .child(div().w(3).h(16).rounded(2).bg(color))
       .child(div().font_semibold().child(`#${c.id}`))
-      .child(badge(KINDS[c.kind] ?? c.kind, c.kind === "change" ? t.ansi5 : t.ansi6))
       .child(badge(c.status, color))
       .when(fresh > 0, (e) => e.child(badge(`${fresh} new`, t.accent)))
       .child(div().flex_none().text_size(11).text_color(t.muted).child(lines));
@@ -245,7 +235,6 @@ export class Thread extends Part {
         .child(this.editing
           ? v_flex().gap(6).flex_none()
             .on_key_down((e, cx) => { if (e.key !== "escape") return; cx.stop_propagation(); this.stopEdit(cx); })
-            .child(kindPicker(this, t))
             .child(field(Textarea.new(this.editDraft)))
             .child(h_flex().h(32).gap(8).items_center()
               .child(button("save-edit", o.busy ? "Saving…" : "Save", t, (_e, cx) => this.saveEdit(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.editor.empty || o.busy || late }))
@@ -289,13 +278,12 @@ export class Composer extends Part {
   init(p, cx) {
     super.init(p);
     this.draft = draftState(this, "Your comment", 4, (cx) => this.save(cx));
-    this.kind = "change";
     cx.timer.after(80, () => this.draft.focus());
   }
 
   save(cx) {
     const text = this.draft.value().trim();
-    if (text) this.owner?.save(text, this.kind, cx, () => { this.draft.set_value(""); this.empty = true; });
+    if (text) this.owner?.save(text, cx, () => { this.draft.set_value(""); this.empty = true; });
   }
 
   render() {
@@ -312,8 +300,7 @@ export class Composer extends Part {
           cx.stop_propagation();
         })
         .child(h_flex().h(24).flex_none().gap(6).items_center()
-          .child(div().font_semibold().child(`Comment on ${lines}${s.side === "old" ? " (removed)" : ""}`))
-          .child(div().flex_1()).child(kindPicker(this, t)))
+          .child(div().font_semibold().child(`Comment on ${lines}${s.side === "old" ? " (removed)" : ""}`)))
         .child(field(Textarea.new(this.draft)))
         .child(h_flex().h(32).flex_none().gap(8).items_center()
           .child(button("save", o.busy ? "Saving…" : "Save", t, (_e, cx) => this.save(cx), { solid: true, tip: "Ctrl+Enter", disabled: this.empty || o.busy }))

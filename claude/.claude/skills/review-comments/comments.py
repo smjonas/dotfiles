@@ -2,17 +2,17 @@
 """Review comments on a branch, kept in .review/comments.md in the repo's main checkout.
 
 Each entry records the code it is about, the branch, and a status: open, resolved
-(change made) or answered (question answered). Run from inside the checkout: every
+(change made) or answered (no change needed). Run from inside the checkout: every
 command works on the branch checked out there. Paths are relative to the repo top.
 
   comments.py list                                   open entries, as text (for the skill)
   comments.py list --json                            every entry, any status, as JSON
-  comments.py add <change|question> <path> <lines> [--commit SHA] <text>
+  comments.py add <path> <lines> [--commit SHA] <text>
                                                      new open entry; lines: 12 or 12-15, or - for the
                                                      whole file; path - for the branch as a whole
   comments.py reply <id> <status> <text> [--by NAME] add a reply (default by Claude), set the status
   comments.py status <id> <status>                   set the status only
-  comments.py edit <id> [--kind K] <text>            replace an open entry's comment (not its replies)
+  comments.py edit <id> <text>                       replace an open entry's comment (not its replies)
   comments.py delete <id>                            remove an entry with its replies
 """
 import argparse
@@ -23,9 +23,8 @@ import subprocess
 import sys
 
 STATUSES = ("open", "resolved", "answered")
-KINDS = ("change", "question")
 HEADER = re.compile(
-    r"^## #(?P<id>\d+) (?P<kind>change|question) · (?P<path>.+?)(?::(?P<lines>\d+(?:-\d+)?))?"
+    r"^## #(?P<id>\d+) · (?P<path>.+?)(?::(?P<lines>\d+(?:-\d+)?))?"
     r"(?: @ (?P<commit>[0-9a-f]+))? · (?P<branch>\S+) · (?P<status>\w+)\s*$"
 )
 # A comment on the branch as a whole has this instead of a path
@@ -36,7 +35,7 @@ REPLY = re.compile(r"^\*\*(?P<by>[^*]+):\*\* ?(?P<text>.*)$")
 FILE_HEADER = """# Review comments
 
 Written in the review panel, processed by Claude with /review-comments.
-Each entry is `open` until Claude sets it to `resolved` (change made) or `answered` (question)."""
+Each entry is `open` until Claude sets it to `resolved` (change made) or `answered` (no change needed)."""
 FENCES = {"kt": "kotlin", "ts": "typescript", "js": "javascript", "py": "python", "yml": "yaml", "sh": "bash", "md": "markdown"}
 
 
@@ -156,7 +155,7 @@ def cmd_list(as_json):
             code, comment, replies = parse_body(body)
             first, _, last = (m["lines"] or "").partition("-")
             result.append({
-                "id": int(m["id"]), "kind": m["kind"], "status": m["status"], "branch": m["branch"],
+                "id": int(m["id"]), "status": m["status"], "branch": m["branch"],
                 "path": None if m["path"] == GENERAL else m["path"],
                 "first": int(first) if first else None, "last": int(last or first) if first else None, "commit": m["commit"],
                 "code": code, "comment": comment, "replies": replies,
@@ -173,7 +172,7 @@ def cmd_list(as_json):
     for m, body in own:
         at = f" @ {m['commit']}" if m["commit"] else ""
         where = "the branch as a whole" if m["path"] == GENERAL else f"{m['path']}:{m['lines']}" if m["lines"] else f"{m['path']} (the whole file)"
-        print(f"\n===== #{m['id']} {m['kind']} · {where}{at}")
+        print(f"\n===== #{m['id']} · {where}{at}")
         print("\n".join(body).strip())
 
 
@@ -193,9 +192,7 @@ def quoted_code(path, first, last, commit):
     return lines[first - 1:last]
 
 
-def cmd_add(kind, path, line_range, commit, text):
-    if kind not in KINDS:
-        fail(f"Kind must be one of {', '.join(KINDS)}, not {kind!r}.")
+def cmd_add(path, line_range, commit, text):
     general, whole = path == "-", line_range == "-"
     m = re.fullmatch(r"(\d+)(?:-(\d+))?", line_range)
     first, last = (int(m[1]), int(m[2] or m[1])) if m else (0, 0)
@@ -233,7 +230,7 @@ def cmd_add(kind, path, line_range, commit, text):
     at = f" @ {commit}" if commit else ""
     lines_text = "" if general or whole else ":" + (str(first) if first == last else f"{first}-{last}")
     quote = [] if code is None else ["```" + FENCES.get(ext, ext), *code, "```", ""]
-    lines += ["", f"## #{entry_id} {kind} · {path}{lines_text}{at} · {branch} · open", "", *quote, *text.split("\n"), ""]
+    lines += ["", f"## #{entry_id} · {path}{lines_text}{at} · {branch} · open", "", *quote, *text.split("\n"), ""]
     write_lines(file, lines)
     print(json.dumps({"id": entry_id}))
 
@@ -267,12 +264,10 @@ def cmd_status(entry_id, status):
     print(f"#{entry_id} is now {status}.")
 
 
-def cmd_edit(entry_id, kind, text):
+def cmd_edit(entry_id, text):
     text = text.strip()
     if not text:
         fail("The comment is empty.")
-    if kind and kind not in KINDS:
-        fail(f"Kind must be one of {', '.join(KINDS)}, not {kind!r}.")
     branch = current_branch()
     path, lines = existing_lines()
     m, start, end = own_entry(lines, entry_id, branch)
@@ -290,10 +285,7 @@ def cmd_edit(entry_id, kind, text):
     j = i
     while j < end and not REPLY.match(lines[j]):
         j += 1
-    header = lines[start]
-    if kind:
-        header = header[: m.start("kind")] + kind + header[m.end("kind"):]
-    lines = lines[:start] + [header] + lines[start + 1:i] + ["", *text.split("\n"), ""] + lines[j:]
+    lines = lines[:i] + ["", *text.split("\n"), ""] + lines[j:]
     write_lines(path, lines)
     print(f"#{entry_id} is edited.")
 
@@ -314,7 +306,6 @@ def parser():
     s = sub.add_parser("list")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("add")
-    s.add_argument("kind")
     s.add_argument("path")
     s.add_argument("lines")
     s.add_argument("--commit")
@@ -331,7 +322,6 @@ def parser():
     s.add_argument("id")
     s = sub.add_parser("edit")
     s.add_argument("id")
-    s.add_argument("--kind")
     s.add_argument("text")
     return p
 
@@ -342,13 +332,13 @@ def main():
         if args.command == "list":
             cmd_list(args.json)
         elif args.command == "add":
-            cmd_add(args.kind, args.path, args.lines, args.commit, args.text)
+            cmd_add(args.path, args.lines, args.commit, args.text)
         elif args.command == "reply":
             cmd_reply(args.id.lstrip("#"), args.status, args.text, args.by)
         elif args.command == "delete":
             cmd_delete(args.id.lstrip("#"))
         elif args.command == "edit":
-            cmd_edit(args.id.lstrip("#"), args.kind, args.text)
+            cmd_edit(args.id.lstrip("#"), args.text)
         else:
             cmd_status(args.id.lstrip("#"), args.status)
     except Failure as e:

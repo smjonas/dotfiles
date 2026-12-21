@@ -907,13 +907,13 @@ export default class Review extends View {
    *  belongs to the tab and goes on when the part (a comment box that closes) is released. */
   later(work) { this.queued.push(work); }
 
-  save(text, kind, cx, done) {
+  save(text, cx, done) {
     const sel = this.sel;
     if (!sel) return;
     const commit = sel.side === "old" ? this.view.a : this.view.b;
     const lines = sel.general || sel.whole ? "-" : sel.first === sel.last ? String(sel.first) : `${sel.first}-${sel.last}`;
     const where = sel.general ? ["-", "-"] : [sel.path, lines, "--commit", commit];
-    this.act(["add", kind, ...where, text], cx, () => { done(); this.cancel(); });
+    this.act(["add", ...where, text], cx, () => { done(); this.cancel(); });
   }
 
   // -- Sending the comments to Claude --

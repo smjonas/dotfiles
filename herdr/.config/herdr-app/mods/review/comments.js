@@ -16,8 +16,6 @@ export async function listComments(where) {
   return JSON.parse(await cli(["list", "--json"], where));
 }
 
-export const KINDS = { change: "Change request", question: "Question" };
-
 /** Where a comment's quoted code is in `text` now: the number of its last line, or null. */
 export function findCode(text, code) {
   const want = code.split("\n").map((l) => l.trim());
