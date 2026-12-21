@@ -11,6 +11,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar, TextView } from "gpui-base";
 import { agents, checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, settings, spaces, theme, window } from "herdr";
 import { cli, findCode, listComments } from "./comments.js";
+import { Colorer } from "./highlight.js";
 import { Chunk, Composer, OWNERS, TYPING, Thread, trackTyping, badge, fileColor, mono, plainMd, plural } from "./parts.js";
 
 const MOD = "review";
@@ -212,6 +213,7 @@ export default class Review extends View {
     this.parts = []; this.partByKey = new Map(); this.entities = new Map(); this.heights = new Map(); this.seq = 0; this.diffSeq = 0;
     this.sel = null; this.busy = false; this.queued = []; this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
     this.key = `review-${Math.random().toString(36).slice(2)}`;
+    this.colorer = new Colorer();
     OWNERS.set(this.key, this);
     this.scroll = ScrollHandle.new();
     this.searchInput = InputState.new({ placeholder: "Find in the diff" });
@@ -240,6 +242,9 @@ export default class Review extends View {
       // Work a part asked for (see later): started here, so it belongs to the tab, not the part.
       for (const work of this.queued.splice(0)) cx.spawn(work);
       if (this.searchTyped && Date.now() - this.searchTyped > 150) { this.searchTyped = 0; this.find(this.searchInput.value(), cx); }
+      // Syntax colors come in over the next ticks, a few ms each, so a big diff shows at once.
+      const colored = this.colorer.step(8);
+      if (colored.length) this.invalidate({ files: colored });
       if (this.dirty) { this.rebuild(cx); cx.notify(); return; }
       // The sticky file name follows the scroll position; redraw only when the file at the top changes.
       if (++ticks % 3 || window()?.visible === false || !this.parts.length) return;
@@ -439,6 +444,7 @@ export default class Review extends View {
     this.longest = longest;
     this.gutterChars = Math.max(3, String(number).length);
     this.sel = null; this.fileTexts = new Map(); this.unfolded = new Set(); this.diffSeq++;
+    this.colorer.start(this.base, this.files);
     this.search.matches = []; this.search.byRow = new Map(); this.search.at = -1; this.focus = null;
     if (this.search.query) this.find(this.search.query);
     this.invalidate({ all: true });
@@ -698,6 +704,7 @@ export default class Review extends View {
       for (const file of this.files) file.row = this.base.findIndex((x) => x.kind === "file" && x.file === file);
       for (const x of rows) if (x.text.length > this.longest) this.longest = Math.min(x.text.length, 400);
       this.focus = null; this.diffSeq++;
+      this.colorer.again(f);
       if (this.search.query) this.find(this.search.query);
       await this.placeComments();
       this.invalidate({ all: true });

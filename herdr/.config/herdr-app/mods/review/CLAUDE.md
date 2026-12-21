@@ -6,6 +6,7 @@ Jonas's own herdr mod: a GitLab-style review of a branch's commits, with line co
 
 - `main.js`: the small "Review changes" dialog (finds the repo, opens the tab) and the tab itself: commits, files, diff, sending to Claude.
 - `parts.js`: nested views of the diff: `Chunk` (diff lines), `Thread` (a comment), `Composer` (new comment).
+- `highlight.js`: syntax colors from Prism (`vendor/prism.js`, a bundle of prismjs core and a few languages). The tab colors a few hunks per timer tick; a `Chunk` draws one text layer per color over its selectable text, which draws no text of its own.
 - `comments.js` wraps `~/.claude/skills/review-comments/comments.py`, which is the only code that reads or writes `.review/comments.md`. If you change that file's format, update `comments.py`, its `list --json`, the panel, and that skill's `SKILL.md` together.
 - State kept between runs: `~/.config/herdr-app/data/review-*.json`. Errors and slow redraws: `data/review.log`.
 

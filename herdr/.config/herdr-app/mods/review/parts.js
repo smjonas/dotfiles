@@ -5,6 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Textarea, TextareaState, TextView } from "gpui-base";
 import { settings, theme } from "herdr";
+import { colorLayers, syntaxColors } from "./highlight.js";
 
 /** Each open review tab by its key. */
 export const OWNERS = new Map();
@@ -91,7 +92,7 @@ export class Chunk extends Part {
   render() {
     const o = this.owner, part = o?.partByKey.get(this.p.key);
     if (!part) return div();
-    const t = theme(), m = o.m, rows = [], lines = [], marks = [], s = o.search;
+    const t = theme(), m = o.m, rows = [], lines = [], marks = [], code = [], s = o.search;
     // The file name row has its own text; the code starts under it.
     const from = o.base[part.start]?.kind === "file" ? part.start + 1 : part.start;
     let offset = 0;
@@ -99,7 +100,9 @@ export class Chunk extends Part {
       const r = o.base[k];
       rows.push(o.lineRow(r, k, t, m));
       if (k < from) continue;
-      const { md, at } = mdLine(r.kind === "@" || r.kind === "file" || r.kind === "more" ? "" : (r.text ?? "").slice(0, 400));
+      const text = r.kind === "@" || r.kind === "file" || r.kind === "more" ? "" : (r.text ?? "").slice(0, 400);
+      const { md, at } = mdLine(text);
+      code.push({ text, hl: r.hl });
       for (const i of s.byRow?.get(k) ?? []) {
         const x = s.matches[i].at, end = Math.min(x + s.length, at.length - 1);
         if (x < at.length - 1) marks.push([offset + at[x], offset + at[end], i === s.at]);
@@ -107,9 +110,13 @@ export class Chunk extends Part {
       lines.push(md); offset += md.length + 3;
     }
     // All code of the chunk as one selectable text over the rows; every match marked, the current one stronger.
-    let code = TextView.markdown("code", lines.join("  \n")).selectable(true)
+    let text = TextView.markdown("code", lines.join("  \n")).selectable(true)
       .on_selection_change((sel) => { o.copied = sel?.text ?? null; });
-    for (const [a, b, current] of marks) code = code.highlight_range(a, b, current ? t.ansi3 + "cc" : t.ansi3 + "55");
+    for (const [a, b, current] of marks) text = text.highlight_range(a, b, current ? t.ansi3 + "cc" : t.ansi3 + "55");
+    // Syntax colors: one text per color over the selectable text, which then draws none of its own.
+    const colors = syntaxColors(t), layers = code.some((l) => l.hl) ? colorLayers(code) : null;
+    const codeBox = () => div().absolute().top((from - part.start) * m.row).left(m.gutters + 18)
+      .w(Math.max(200, o.width - m.gutters - 18)).line_height(`${m.row}px`);
     return v_flex().id("chunk").relative().w_full().min_w(o.width).font_family(mono())
       // Press on line numbers and drag over more, as in GitLab; the box opens on release (the tab's
       // window-wide mouse-up). Shift extends the open selection. The tab's timer redraws.
@@ -131,8 +138,8 @@ export class Chunk extends Part {
         if (k >= part.start && k < part.end) o.dragMove(k);
       })
       .children(rows)
-      .when(lines.length > 0, (e) => e.child(div().absolute().top((from - part.start) * m.row).left(m.gutters + 18)
-        .w(Math.max(200, o.width - m.gutters - 18)).line_height(`${m.row}px`).text_color(t.foreground).child(code)))
+      .when(lines.length > 0, (e) => e.child(codeBox().text_color(layers ? "#00000000" : t.foreground).child(text)))
+      .when(Boolean(layers), (e) => e.children(layers.flatMap((l, g) => (l ? [codeBox().whitespace_nowrap().text_color(colors[g]).child(l)] : []))))
       .when(Boolean(part.folded), (e) => e.child(h_flex().h(m.row * 2).px(14).gap(10).items_center().text_color(t.muted)
         .child(`${part.folded} diff lines, folded to keep the review quick.`)
         .child(button("unfold", "Show them", t, () => o.unfold(part.file.path)))));
