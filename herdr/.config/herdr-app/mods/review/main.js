@@ -1,6 +1,8 @@
 // Reviewing a branch's commits, like a merge request in GitLab. Two views of one mod:
-// - a small dialog (the palette's or the tab menu's "Review changes"): finds the repo and branch
-//   of the focused terminal (or the right-clicked tab) and opens the review tab for it;
+// - a small dialog (the palette's or the tab menu's "Review changes"): finds the agent session of
+//   the focused terminal (or the right-clicked tab), its repo and the branches it worked on (the
+//   `review.branches` label my-agents keeps), and opens the review tab for one of them: straight
+//   away if there's one, else after a pick, the checked-out one first;
 // - a tab with props { folder, on, branch }: the branch's commits since dev (on dev itself, its
 //   latest commits), their files and the diff of the chosen commits: by default the whole branch
 //   (on dev: the unpushed commits, else the latest one); a click picks one commit, Shift+click a
@@ -9,13 +11,15 @@
 //   as threads under their lines, with replies, Resolve and Reopen (see comments.js).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar, TextView } from "gpui-base";
-import { agents, checking, closeOverlay, exec, focused, home, panes, props, readTextFile, run, settings, spaces, theme, window } from "herdr";
+import { agents, checking, closeOverlay, exec, focused, home, openOverlay, panes, props, readTextFile, run, settings, spaces, terminals, theme, window } from "herdr";
 import { benchTyping } from "./bench.js";
 import { cli, findCode, listComments } from "./comments.js";
 import { Colorer } from "./highlight.js";
 import { Chunk, Composer, OWNERS, TYPING, Thread, trackTyping, badge, fileColor, mono, plainMd, plural } from "./parts.js";
 
 const MOD = "review";
+// The branches an agent session worked on, oldest first: a label my-agents puts on its terminal.
+const BRANCHES_LABEL = "review.branches";
 // Errors and slow redraws (over 30 ms) go to data/review.log, to find out what went wrong.
 import * as fs from "fs/promises";
 const perfLines = [];
@@ -128,14 +132,20 @@ function diffRows(text) {
 
 /** The repo the dialog is about: the right-clicked tab's (props { tab, space }), else where the
  *  focused terminal is, else the shown tab's or space's folder. */
+// The session to review: the focused pane, or the right-clicked tab's, but an agent in that tab
+// if the pane isn't one. An agent's folder is its program's (`foreground.cwd`), not its shell's:
+// Claude may have moved into a worktree while the shell stayed in the main checkout.
 function location(p) {
   const f = focused();
   const space = spaces().find((s) => (p?.space ? s.id === p.space : s.active));
   const tab = p?.tab ?? f?.tab;
-  const pane = !p?.tab && f?.pane ? panes().find((x) => x.pane === f.pane) : null;
-  const sibling = panes().find((x) => x.tab === tab && x.cwd);
-  const own = pane?.cwd || (!p?.tab && f?.cwd);
-  return { cwd: own || sibling?.cwd || space?.folder || null, on: space?.machine ?? null, space: space?.id };
+  const all = panes().filter((x) => x.tab === tab);
+  const pane = !p?.tab && f?.pane ? all.find((x) => x.pane === f.pane) : null;
+  const agent = pane?.status ? pane : all.find((x) => x.status && x.terminal);
+  const term = agent ? terminals().find((x) => x.address === agent.terminal) : null;
+  const own = term?.foreground?.cwd || agent?.cwd || pane?.cwd || (!p?.tab && f?.cwd);
+  const branches = (term?.labels?.[BRANCHES_LABEL] ?? "").split(",").filter(Boolean);
+  return { cwd: own || all.find((x) => x.cwd)?.cwd || space?.folder || null, on: space?.machine ?? null, space: space?.id, branches };
 }
 
 // A repo as it's called day to day, as in the Agents panel (my-agents): the folder right under
@@ -153,6 +163,30 @@ function repoName(root) {
   const dir = at >= 0 && parts[at - 1] === "Desktop" && parts[at + 1] ? parts[at + 1] : parts[parts.length - 1];
   return REPO_NAMES[dir] ?? dir;
 }
+/** What the dialog offers for `where` (see location): { branch, folder, head, note }, the
+ *  session's branches that still exist, newest first, the one checked out there on top. Each
+ *  opens in the checkout it's in, if any, else in the session's. Without any: the branch
+ *  checked out there (`head`: the commit, on a detached HEAD). */
+async function branchChoices(where) {
+  const root = (await git(["rev-parse", "--show-toplevel"], where)).trim(), at = { cwd: root, on: where.on };
+  const current = (await git(["branch", "--show-current"], at)).trim();
+  const heads = new Set((await git(["for-each-ref", "--format=%(refname:short)", "refs/heads"], at)).split("\n").filter(Boolean));
+  const checkouts = new Map();
+  let path = null;
+  for (const line of (await git(["worktree", "list", "--porcelain"], at)).split("\n")) {
+    if (line.startsWith("worktree ")) path = line.slice(9);
+    else if (line.startsWith("branch refs/heads/")) checkouts.set(line.slice(18), path);
+  }
+  const listed = where.branches.filter((b) => heads.has(b)).reverse();
+  if (!listed.length) return [{ branch: current, folder: root, head: current || short((await git(["rev-parse", "HEAD"], at)).trim()) }];
+  const ordered = listed.includes(current) ? [current, ...listed.filter((b) => b !== current)] : listed;
+  return ordered.map((branch) => {
+    const folder = checkouts.get(branch) ?? root;
+    const note = branch === current ? "checked out" : checkouts.has(branch) ? "in another worktree" : "not checked out";
+    return { branch, folder, head: branch, note };
+  });
+}
+
 /** A session's place for people: "Development / 2". */
 const tabLabel = (a) => `${a.space_name} / ${a.tab_name || a.tab_index}`;
 /** The tab's title: "Review NeoBase · dev", the branch cut to keep the tab short. */
@@ -172,33 +206,62 @@ export default class Review extends View {
   initDialog(cx) {
     this.error = null;
     this.handle.focus();
-    const where = location(props());
+    const p = props();
+    if (p.choices) { this.choices = p.choices; this.at = 0; this.place = { on: p.on ?? null, space: p.space }; return; }
+    const where = location(p);
     if (checking()) return;
     if (!where.cwd) { this.error = "No folder: focus a terminal in the repo to review."; return; }
     cx.spawn(async (cx) => {
       try {
-        const root = (await git(["rev-parse", "--show-toplevel"], where)).trim(), at = { cwd: root, on: where.on };
-        const branch = (await git(["branch", "--show-current"], at)).trim();
-        const head = branch || short((await git(["rev-parse", "HEAD"], at)).trim());
-        closeOverlay(props().overlay);
-        run("tab.new", {
-          name: tabTitle(repoName(root), head),
-          ...(where.space ? { space: where.space } : {}),
-          mod: MOD,
-          props: { folder: root, on: where.on, branch },
-        });
+        const choices = await branchChoices(where);
+        if (choices.length === 1) return this.open(choices[0], where);
+        // A dialog as tall as its list, in place of this one.
+        closeOverlay(p.overlay);
+        openOverlay({ mod: MOD, kind: "dialog", width: 380, height: Math.min(76 + 30 * choices.length, 400), props: { choices, on: where.on, space: where.space } });
       } catch (e) {
         this.error = String(e.message ?? e); cx.notify();
       }
     });
   }
 
+  /** Opens the review tab of `choice` ({ branch, folder, head }) and closes the dialog. */
+  open(choice, place) {
+    closeOverlay(props().overlay);
+    run("tab.new", {
+      name: tabTitle(repoName(choice.folder), choice.branch || choice.head),
+      ...(place.space ? { space: place.space } : {}),
+      mod: MOD,
+      props: { folder: choice.folder, on: place.on, branch: choice.branch },
+    });
+  }
+
   renderDialog(t) {
-    return v_flex().id("review-dialog").track_focus(this.handle)
-      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); } })
-      .size_full().p(18).gap(6).justify_center().bg(t.popover).text_color(t.foreground).text_size(12.5)
-      .child(div().text_size(15).font_semibold().child("Review changes"))
-      .child(div().text_color(this.error ? t.ansi1 : t.muted).child(this.error ?? "Opening the review…"));
+    const close = () => closeOverlay(props().overlay);
+    const root = v_flex().id("review-dialog").track_focus(this.handle)
+      .size_full().p(18).gap(6).bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .child(div().text_size(15).font_semibold().child("Review changes"));
+    if (!this.choices) {
+      return root.justify_center()
+        .on_key_down((e, cx) => { if (e.key === "escape") { close(); cx.stop_propagation(); } })
+        .child(div().text_color(this.error ? t.ansi1 : t.muted).child(this.error ?? "Opening the review…"));
+    }
+    const n = this.choices.length;
+    return root
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") close();
+        else if (e.key === "down") this.at = (this.at + 1) % n;
+        else if (e.key === "up") this.at = (this.at + n - 1) % n;
+        else if (e.key === "enter") this.open(this.choices[this.at], this.place);
+        else return;
+        cx.stop_propagation(); cx.notify();
+      })
+      .child(div().text_color(t.muted).mb(2).child("The branches this session worked on:"))
+      .children(this.choices.map((c, i) => h_flex().id(`choice-${i}`).h(26).px(8).gap(8).items_center().rounded(5).cursor_pointer()
+        .when(i === this.at, (el) => el.bg(t.selected))
+        .hover((s) => s.bg(t.hover))
+        .on_click(() => this.open(c, this.place))
+        .child(div().flex_1().min_w(0).truncate().font_family(mono()).child(c.branch))
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(c.note ?? ""))));
   }
 
   // ---- The tab: commits, files, the diff and its comment threads ----
