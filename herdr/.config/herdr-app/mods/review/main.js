@@ -1,8 +1,8 @@
 // Reviewing a branch's commits, like a merge request in GitLab. Two views of one mod:
 // - a small dialog (the palette's or the tab menu's "Review changes"): finds the agent session of
-//   the focused terminal (or the right-clicked tab), its repo and the branches it worked on (the
-//   `review.branches` label my-agents keeps), and opens the review tab for one of them: straight
-//   away if there's one, else after a pick, the checked-out one first;
+//   the focused terminal (or the right-clicked tab), its repo and the branches it changed something
+//   on (`task branches`, from what Claude's `task hook` records), and opens the review tab for one
+//   of them: straight away if there's one, else after a pick, the one it's on now first;
 // - a tab with props { folder, on, branch }: the branch's commits since dev (on dev itself, its
 //   latest commits), their files and the diff of the chosen commits: by default the whole branch
 //   (on dev: the unpushed commits, else the latest one); a click picks one commit, Shift+click a
@@ -18,8 +18,6 @@ import { Colorer } from "./highlight.js";
 import { Chunk, Composer, OWNERS, TYPING, Thread, trackTyping, badge, fileColor, mono, plainMd, plural } from "./parts.js";
 
 const MOD = "review";
-// The branches an agent session worked on, oldest first: a label my-agents puts on its terminal.
-const BRANCHES_LABEL = "review.branches";
 // Errors and slow redraws (over 30 ms) go to data/review.log, to find out what went wrong.
 import * as fs from "fs/promises";
 const perfLines = [];
@@ -133,8 +131,8 @@ function diffRows(text) {
 /** The repo the dialog is about: the right-clicked tab's (props { tab, space }), else where the
  *  focused terminal is, else the shown tab's or space's folder. */
 // The session to review: the focused pane, or the right-clicked tab's, but an agent in that tab
-// if the pane isn't one. An agent's folder is its program's (`foreground.cwd`), not its shell's:
-// Claude may have moved into a worktree while the shell stayed in the main checkout.
+// if the pane isn't one. Its folder is its program's (`foreground.cwd`) where that differs from
+// its shell's; `terminal` and `session` (a `--resume <id>`) find what it worked on.
 function location(p) {
   const f = focused();
   const space = spaces().find((s) => (p?.space ? s.id === p.space : s.active));
@@ -144,8 +142,21 @@ function location(p) {
   const agent = pane?.status ? pane : all.find((x) => x.status && x.terminal);
   const term = agent ? terminals().find((x) => x.address === agent.terminal) : null;
   const own = term?.foreground?.cwd || agent?.cwd || pane?.cwd || (!p?.tab && f?.cwd);
-  const branches = (term?.labels?.[BRANCHES_LABEL] ?? "").split(",").filter(Boolean);
-  return { cwd: own || all.find((x) => x.cwd)?.cwd || space?.folder || null, on: space?.machine ?? null, space: space?.id, branches };
+  const argv = term?.foreground?.argv ?? [];
+  const resumed = argv.indexOf("--resume");
+  return {
+    cwd: own || all.find((x) => x.cwd)?.cwd || space?.folder || null, on: space?.machine ?? null, space: space?.id,
+    terminal: agent?.terminal ?? null, session: resumed >= 0 ? argv[resumed + 1] ?? null : null,
+  };
+}
+
+/** The session's branches, last changed first, and `current`, the one its folder is on now
+ *  (see `task branches` in agents-config). Empty where there's no such session or no `task`. */
+async function sessionBranches(where) {
+  if (!where.terminal && !where.session) return { branches: [], current: "" };
+  const args = ["branches", ...(where.terminal ? ["--terminal", where.terminal] : []), ...(where.session ? ["--session", where.session] : [])];
+  const r = await exec("task", args, { on: where.on, timeout: 20000 }).catch(() => null);
+  try { return r?.code === 0 ? JSON.parse(r.stdout) : { branches: [], current: "" }; } catch { return { branches: [], current: "" }; }
 }
 
 // A repo as it's called day to day, as in the Agents panel (my-agents): the folder right under
@@ -164,27 +175,32 @@ function repoName(root) {
   return REPO_NAMES[dir] ?? dir;
 }
 /** What the dialog offers for `where` (see location): { branch, folder, head, note }, the
- *  session's branches that still exist, newest first, the one checked out there on top. Each
- *  opens in the checkout it's in, if any, else in the session's. Without any: the branch
- *  checked out there (`head`: the commit, on a detached HEAD). */
+ *  session's branches that still exist, last changed first, the one it's on now on top. Each
+ *  opens in the checkout it's in, if any, else in the session's. Without any: the branch of the
+ *  session's folder (`head`: the commit, on a detached HEAD). */
 async function branchChoices(where) {
   const root = (await git(["rev-parse", "--show-toplevel"], where)).trim(), at = { cwd: root, on: where.on };
-  const current = (await git(["branch", "--show-current"], at)).trim();
-  const heads = new Set((await git(["for-each-ref", "--format=%(refname:short)", "refs/heads"], at)).split("\n").filter(Boolean));
+  const [session, heads, worktrees] = await Promise.all([
+    sessionBranches(where),
+    git(["for-each-ref", "--format=%(refname:short)", "refs/heads"], at),
+    git(["worktree", "list", "--porcelain"], at),
+  ]);
+  const exists = new Set(heads.split("\n").filter(Boolean));
   const checkouts = new Map();
   let path = null;
-  for (const line of (await git(["worktree", "list", "--porcelain"], at)).split("\n")) {
+  for (const line of worktrees.split("\n")) {
     if (line.startsWith("worktree ")) path = line.slice(9);
     else if (line.startsWith("branch refs/heads/")) checkouts.set(line.slice(18), path);
   }
-  const listed = where.branches.filter((b) => heads.has(b)).reverse();
-  if (!listed.length) return [{ branch: current, folder: root, head: current || short((await git(["rev-parse", "HEAD"], at)).trim()) }];
-  const ordered = listed.includes(current) ? [current, ...listed.filter((b) => b !== current)] : listed;
-  return ordered.map((branch) => {
-    const folder = checkouts.get(branch) ?? root;
-    const note = branch === current ? "checked out" : checkouts.has(branch) ? "in another worktree" : "not checked out";
-    return { branch, folder, head: branch, note };
-  });
+  const choice = (branch) => ({ branch, folder: checkouts.get(branch) ?? root, head: branch, note: checkouts.has(branch) ? "checked out" : "not checked out" });
+  const listed = session.branches.filter((b) => exists.has(b));
+  if (!listed.length) {
+    if (session.current && exists.has(session.current)) return [choice(session.current)];
+    const current = (await git(["branch", "--show-current"], at)).trim();
+    return [{ branch: current, folder: root, head: current || short((await git(["rev-parse", "HEAD"], at)).trim()) }];
+  }
+  const ordered = listed.includes(session.current) ? [session.current, ...listed.filter((b) => b !== session.current)] : listed;
+  return ordered.map(choice);
 }
 
 /** A session's place for people: "Development / 2". */
@@ -255,7 +271,7 @@ export default class Review extends View {
         else return;
         cx.stop_propagation(); cx.notify();
       })
-      .child(div().text_color(t.muted).mb(2).child("The branches this session worked on:"))
+      .child(div().text_color(t.muted).mb(2).child("The branches this session changed:"))
       .children(this.choices.map((c, i) => h_flex().id(`choice-${i}`).h(26).px(8).gap(8).items_center().rounded(5).cursor_pointer()
         .when(i === this.at, (el) => el.bg(t.selected))
         .hover((s) => s.bg(t.hover))
