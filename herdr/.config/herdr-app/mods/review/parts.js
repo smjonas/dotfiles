@@ -122,12 +122,13 @@ export class Chunk extends Part {
     return v_flex().id("chunk").relative().w_full().min_w(o.width).font_family(mono())
       // Press on line numbers and drag over more, as in GitLab; the box opens on release (the tab's
       // window-wide mouse-up). Shift extends the open selection. The tab's timer redraws.
-      .on_mouse_down("left", (e) => {
+      .on_mouse_down("left", (e, cx) => {
         const x = (e.local_position?.x ?? Infinity) / zoom(), y = (e.local_position?.y ?? -1) / zoom();
         if (x > m.gutters || y < 0) return;
         const k = part.start + Math.floor(y / m.row), kind = o.base[k]?.kind;
         if (kind === "@" || kind === "more") return o.expand(k);
-        if (k < part.end) o.dragStart(k, e.modifiers.shift);
+        // The open box's own lines: the tab must not take the keyboard from the box.
+        if (k < part.end && o.dragStart(k, e.modifiers.shift) === true) cx.stop_propagation();
       })
       .on_mouse_move((e) => {
         // The line under the pointer, for the o key.

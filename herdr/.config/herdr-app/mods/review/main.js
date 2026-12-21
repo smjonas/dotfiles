@@ -823,7 +823,8 @@ export default class Review extends View {
 
   // -- Writing comments --
 
-  /** A press on a line's numbers starts selecting lines (with shift: extends the selection). */
+  /** A press on a line's numbers starts selecting lines (with shift: extends the selection).
+   *  True when the press is on the lines of the open comment box, which stays as it is. */
   dragStart(row, extend) {
     const r = this.base[row];
     if (!r || !r.kind || !"+- ".includes(r.kind)) return;
@@ -831,8 +832,11 @@ export default class Review extends View {
     const side = r.kind === "-" ? "old" : "new", line = side === "old" ? r.old : r.new, path = r.file.path;
     const before = this.sel?.path, same = extend && this.sel && this.sel.path === path && this.sel.side === side;
     const anchor = same ? (line < this.sel.first ? this.sel.last : this.sel.first) : line;
+    const first = Math.min(anchor, line), last = Math.max(anchor, line), s = this.sel;
     this.drag = { path, side, anchor };
-    this.sel = { path, side, first: Math.min(anchor, line), last: Math.max(anchor, line), dragging: true };
+    // A press on the lines whose box is open keeps the box and its draft, until a drag changes them.
+    if (s && !s.dragging && !s.whole && !s.general && s.path === path && s.side === side && s.first === first && s.last === last) return true;
+    this.sel = { path, side, first, last, dragging: true };
     this.note = null;
     this.invalidate({ files: [before, path] });
   }
@@ -845,7 +849,7 @@ export default class Review extends View {
     if (line === undefined) return;
     const first = Math.min(d.anchor, line), last = Math.max(d.anchor, line);
     if (first === this.sel.first && last === this.sel.last) return;
-    this.sel = { ...this.sel, first, last };
+    this.sel = { ...this.sel, first, last, dragging: true };
     this.invalidate({ files: [d.path] });
   }
 
@@ -853,6 +857,7 @@ export default class Review extends View {
   dragEnd() {
     if (!this.drag) return;
     this.drag = null;
+    if (!this.sel?.dragging) return;
     this.sel = { ...this.sel, dragging: false };
     this.invalidate({ files: [this.sel.path] });
   }
