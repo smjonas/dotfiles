@@ -412,12 +412,12 @@ export default class Review extends View {
   setPick(pick, cx) {
     if (pick && this.pick && pick.newest === this.pick.newest && pick.oldest === this.pick.oldest) return;
     this.pick = pick; this.loading = true; this.invalidate();
-    // Not cx.spawn: a commit link in a thread calls this with the thread's cx, and the new diff may drop that thread.
-    (async () => {
+    // Owned by the tab: a commit link in a thread calls this with the thread's cx, and the new diff may drop that thread.
+    cx.spawn(async () => {
       try { await this.loadDiff(); await this.placeComments(); this.error = null; }
       catch (e) { this.error = String(e.message ?? e); }
       finally { this.loading = false; this.invalidate(); }
-    })();
+    }, { owner: this });
   }
 
   async loadDiff() {
@@ -887,9 +887,10 @@ export default class Review extends View {
   act(args, cx, after) {
     if (this.busy) return;
     this.busy = true; this.note = null; this.invalidate();
-    // Not cx.spawn: cx is often a comment box's, which closes (and would cancel its tasks) when
-    // the comment is saved. Nothing here needs a cx: the tab's timer redraws.
-    (async () => {
+    // Owned by the tab: cx is often a comment box's, which closes when the comment is saved, and
+    // work it owns (even a plain promise's calls) would end with it, leaving "Saving…" for good.
+    // Nothing here needs a cx: the tab's timer redraws.
+    cx.spawn(async () => {
       try {
         await cli(args, this.where);
         after?.();
@@ -899,7 +900,7 @@ export default class Review extends View {
       } finally {
         this.busy = false; this.invalidate();
       }
-    })();
+    }, { owner: this });
   }
 
   save(text, kind, cx, done) {

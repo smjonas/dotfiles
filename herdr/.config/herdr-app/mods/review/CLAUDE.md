@@ -11,7 +11,7 @@ Jonas's own herdr mod: a GitLab-style review of a branch's commits, with line co
 
 ## Gotchas (each cost a bug)
 
-- Only the tab's own `cx` may rebuild or create parts (`now(cx)`, `rebuild`). From a part's handler, call `invalidate()` and let the tab's 50 ms timer redraw. Async work started there runs as a plain `(async () => …)()`, not `cx.spawn`, because the part may be released and its tasks cancelled.
+- Only the tab's own `cx` may rebuild or create parts (`now(cx)`, `rebuild`). From a part's handler, call `invalidate()` and let the tab's 50 ms timer redraw. Async work started there runs in `cx.spawn(…, { owner: tab })`: the part may be released, and work it owns (its own `cx.spawn`, and apparently a plain promise's pending calls too) would end with it, leaving `busy` or `loading` set for good.
 - A missing data file reads as `null`: use `JSON.parse(t) ?? {}`.
 - Text boxes must go through `draftState` / `trackTyping`, so single-key shortcuts stay off while someone types. Ctrl+Enter in a textarea arrives as its `"submit"` event.
 - Popovers (send picker, shortcut list) are the root's last children, so they draw over the diff.
