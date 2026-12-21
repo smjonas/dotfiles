@@ -212,6 +212,8 @@ export default class Review extends View {
     this.commits = []; this.scope = null; this.pick = null; this.anchor = null; this.files = []; this.base = []; this.longest = 0; this.gutterChars = 3;
     this.comments = []; this.placed = new Map(); this.threads = new Map(); this.diffWidth = 900; this.unfolded = new Set();
     this.parts = []; this.partByKey = new Map(); this.entities = new Map(); this.heights = new Map(); this.seq = 0; this.diffSeq = 0;
+    // The chunks near the view (see cull), and where a jump goes until the view is there.
+    this.near = new Set(); this.pinned = null;
     this.sel = null; this.busy = false; this.queued = []; this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
     this.key = `review-${Math.random().toString(36).slice(2)}`;
     this.colorer = new Colorer();
@@ -244,6 +246,7 @@ export default class Review extends View {
     cx.timer.every(50, (cx) => {
       // Work a part asked for (see later): started here, so it belongs to the tab, not the part.
       for (const work of this.queued.splice(0)) cx.spawn(work);
+      this.cull();
       if (this.searchTyped && Date.now() - this.searchTyped > 150) { this.searchTyped = 0; this.find(this.searchInput.value(), cx); }
       // Syntax colors come in over the next ticks, a few ms each, so a big diff shows at once.
       const colored = this.colorer.step(8);
@@ -451,6 +454,7 @@ export default class Review extends View {
     this.search.matches = []; this.search.byRow = new Map(); this.search.at = -1; this.focus = null;
     if (this.search.query) this.find(this.search.query);
     this.invalidate({ all: true });
+    this.pin(0);
     this.scroll.scroll_to_item(0);
   }
 
@@ -612,7 +616,29 @@ export default class Review extends View {
     }
     this.parts = parts;
     this.partByKey = new Map(parts.map((p) => [p.key, p]));
+    for (const key of this.near) if (!keep.has(key)) this.near.delete(key);
+    this.cull();
   }
+
+  /** Chunks far from the view draw as empty space of their height: the window lays out every
+   *  element of the diff on each frame, which made typing slow in a big diff. A chunk coming near
+   *  redraws; the tab's timer checks every tick, a screen ahead each way. */
+  cull() {
+    if (!this.m) return;
+    const screen = this.scroll.viewport_size().height || 1200, ys = [this.scroll.offset().y];
+    if (this.pinned && Date.now() < this.pinned.until) ys.push(this.pinned.y);
+    let top = 0;
+    for (const p of this.parts) {
+      const h = this.partHeight(p), near = ys.some((y) => top + h > y - screen && top < y + 2 * screen);
+      top += h;
+      if (p.kind !== "chunk" || near === this.near.has(p.key)) continue;
+      if (near) this.near.add(p.key); else this.near.delete(p.key);
+      p.entity?.set_props({ owner: this.key, key: p.key, id: p.id, v: ++this.seq });
+    }
+  }
+
+  /** Draws the chunks around `y` now, before a jump there: the scroll position moves only on the next frame. */
+  pin(y) { this.pinned = { y, until: Date.now() + 500 }; this.cull(); }
 
   partHeight(part) {
     if (part.kind === "chunk") return (part.end - part.start) * this.m.row + (part.folded ? this.m.row * 2 : 0);
@@ -643,6 +669,7 @@ export default class Review extends View {
   jumpTo(index, cx) {
     if (index < 0 || index >= this.parts.length) return;
     const top = this.partTop(index);
+    this.pin(top);
     if (top > this.scroll.offset().y + 1) {
       // First to the part that ends a screen below the target, which leaves the target just above
       // the top edge (not to the very end, which flashes the end of the diff), then up to it.
@@ -1088,7 +1115,7 @@ export default class Review extends View {
           .child(number("old")).child(number("new")))
         .child(div().w(18).flex_none().pl(4).text_color(tint ?? t.dim).child(tint ? col(() => r.kind) : "")));
     }
-    return div().relative().w_full().h((end - start) * m.row).children(blocks);
+    return div().relative().w_full().flex_none().h((end - start) * m.row).children(blocks);
   }
 
   /** A file's name row, or the hidden lines above a hunk or after the last one: an arrow in the numbers shows more. */
@@ -1205,7 +1232,7 @@ export default class Review extends View {
           .child(div().text_size(11).text_color(t.muted).child(plural(threadCount, "comment")))
           .child(icon("prev-comment", "chevron-up", (_e, cx) => this.stepThread(-1, cx)).tooltip("Previous comment (p)"))
           .child(icon("next-comment", "chevron-down", (_e, cx) => this.stepThread(1, cx)).tooltip("Next comment (n)"))))
-        .child(icon("comment-branch", "comment-plus", (_e, cx) => { this.commentOn(null); this.now(cx); this.scroll.scroll_to_item(0); }).tooltip("Comment on the whole branch"))
+        .child(icon("comment-branch", "comment-plus", (_e, cx) => { this.commentOn(null); this.now(cx); this.pin(0); this.scroll.scroll_to_item(0); }).tooltip("Comment on the whole branch"))
         .child(icon("find", "search", (_e, cx) => (s.open ? this.closeSearch(cx) : this.openSearch(cx)), s.open).tooltip("Find (/ or Ctrl+F)"))
         .child(icon("keys", "keyboard", (_e, cx) => { this.keysOpen = !this.keysOpen; cx.notify(); }, this.keysOpen).tooltip("Keyboard shortcuts (?)"))
         .when(fresh > 0, (e) => e.child(div().id("unread").h(28).px(10).flex().items_center().rounded(6).cursor_pointer().text_size(12).font_semibold()

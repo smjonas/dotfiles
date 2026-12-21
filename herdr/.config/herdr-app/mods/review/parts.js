@@ -92,6 +92,8 @@ export class Chunk extends Part {
   render() {
     const o = this.owner, part = o?.partByKey.get(this.p.key);
     if (!part) return div();
+    // Far from the view: only its height (the tab's cull).
+    if (!o.near.has(part.key)) return div().w_full().min_w(o.width).flex_none().h((part.end - part.start + (part.folded ? 2 : 0)) * (o.m?.row ?? 0));
     const t = theme(), m = o.m, lines = [], marks = [], code = [], s = o.search;
     // The file name row has its own text; the code starts under it.
     const from = o.base[part.start]?.kind === "file" ? part.start + 1 : part.start;
