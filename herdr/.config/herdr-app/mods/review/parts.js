@@ -92,13 +92,12 @@ export class Chunk extends Part {
   render() {
     const o = this.owner, part = o?.partByKey.get(this.p.key);
     if (!part) return div();
-    const t = theme(), m = o.m, rows = [], lines = [], marks = [], code = [], s = o.search;
+    const t = theme(), m = o.m, lines = [], marks = [], code = [], s = o.search;
     // The file name row has its own text; the code starts under it.
     const from = o.base[part.start]?.kind === "file" ? part.start + 1 : part.start;
     let offset = 0;
     for (let k = part.start; k < part.end; k++) {
       const r = o.base[k];
-      rows.push(o.lineRow(r, k, t, m));
       if (k < from) continue;
       const text = r.kind === "@" || r.kind === "file" || r.kind === "more" ? "" : (r.text ?? "").slice(0, 400);
       const { md, at } = mdLine(text);
@@ -137,7 +136,7 @@ export class Chunk extends Part {
         const k = part.start + Math.floor((e.local_position?.y ?? -1) / zoom() / m.row);
         if (k >= part.start && k < part.end) o.dragMove(k);
       })
-      .children(rows)
+      .child(o.lineRows(part.start, part.end, t, m))
       .when(lines.length > 0, (e) => e.child(codeBox().text_color(layers ? "#00000000" : t.foreground).child(text)))
       .when(Boolean(layers), (e) => e.children(layers.flatMap((l, g) => (l ? [codeBox().whitespace_nowrap().text_color(colors[g]).child(l)] : []))))
       .when(Boolean(part.folded), (e) => e.child(h_flex().h(m.row * 2).px(14).gap(10).items_center().text_color(t.muted)

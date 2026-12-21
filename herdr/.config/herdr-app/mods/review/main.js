@@ -1059,28 +1059,46 @@ export default class Review extends View {
       .child(svg(`mods/review/${name}.svg`).size(14).text_color(t.muted));
   }
 
-  /** One diff row's backdrop, drawn by a Chunk (no handlers: the chunk takes the presses). The
-   *  code itself is in the chunk's selectable text, laid over the rows. */
-  lineRow(r, k, t, m) {
-    if (r.kind === "file") return this.fileHeader(r.file, t, m, false);
-    if (r.kind === "@" || r.kind === "more") {
-      // The hidden lines above a hunk, or after the last one: an arrow in the numbers shows more.
-      const up = r.kind === "@";
-      return h_flex().w_full().h(m.row).flex_none().items_center().bg(t.ansi4 + "1f").text_color(t.ansi4)
-        .child(h_flex().w(m.gutters).h_full().flex_none().items_center().justify_center().bg(t.ansi4 + "26").cursor_pointer()
-          .child(svg(`mods/review/expand-${up ? "up" : "down"}.svg`).size(14).text_color(t.muted)))
-        .child(div().px(10).truncate().child(up ? r.text : ""));
+  /** The backdrop of diff rows [start, end), drawn by a Chunk (no handlers: the chunk takes the
+   *  presses). The code itself is in the chunk's selectable text, laid over the rows. Each run of
+   *  like rows is one block with its numbers as one text: the window lays out every row of the
+   *  diff on each frame, so elements per row made typing slow. */
+  lineRows(start, end, t, m) {
+    const s = this.sel, blocks = [];
+    const special = (r) => r.kind === "file" || r.kind === "@" || r.kind === "more";
+    const selected = (r) => {
+      const side = r.kind === "-" ? "old" : "new", line = side === "old" ? r.old : r.new;
+      return Boolean(s && r.kind && r.file?.path === s.path && s.side === side && line >= s.first && line <= s.last);
+    };
+    for (let k = start, j; k < end; k = j) {
+      const r = this.base[k], top = (k - start) * m.row;
+      j = k + 1;
+      if (special(r)) { blocks.push(this.specialRow(r, t, m).absolute().top(top).left(0)); continue; }
+      const on = selected(r);
+      while (j < end && this.base[j].kind === r.kind && !special(this.base[j]) && selected(this.base[j]) === on) j++;
+      const rows = this.base.slice(k, j), col = (f) => rows.map(f).join("\n");
+      // Added and removed lines as in GitLab: a tinted line, a stronger tint behind the numbers.
+      const tint = r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : null;
+      const number = (key) => div().w(m.gutter).flex_none().pr(6).text_right().text_color(tint ?? t.muted)
+        .child(col((x) => (x[key] === undefined ? "" : String(x[key]))));
+      blocks.push(h_flex().absolute().top(top).left(0).w_full().h((j - k) * m.row).line_height(`${m.row}px`)
+        .when(Boolean(tint), (e) => e.bg(tint + "26")).when(on, (e) => e.bg(t.accent + "40"))
+        .child(h_flex().flex_none().h_full().when(Boolean(r.kind), (e) => e.cursor_pointer())
+          .when(Boolean(tint), (e) => e.bg(tint + "33")).when(on, (e) => e.bg(t.accent + "66"))
+          .child(number("old")).child(number("new")))
+        .child(div().w(18).flex_none().pl(4).text_color(tint ?? t.dim).child(tint ? col(() => r.kind) : "")));
     }
-    // Added and removed lines as in GitLab: a tinted line, a stronger tint behind the numbers.
-    const tint = r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : null;
-    const s = this.sel, side = r.kind === "-" ? "old" : "new", line = side === "old" ? r.old : r.new;
-    const selected = s && r.kind && r.file?.path === s.path && s.side === side && line >= s.first && line <= s.last;
-    const number = (n) => div().w(m.gutter).flex_none().pr(6).text_right().text_color(tint ?? t.muted).child(n === undefined ? "" : String(n));
-    return h_flex().w_full().h(m.row).flex_none().when(Boolean(tint), (e) => e.bg(tint + "26")).when(Boolean(selected), (e) => e.bg(t.accent + "40"))
-      .child(h_flex().flex_none().h_full().items_center().when(Boolean(r.kind), (e) => e.cursor_pointer())
-        .when(Boolean(tint), (e) => e.bg(tint + "33")).when(Boolean(selected), (e) => e.bg(t.accent + "66"))
-        .child(number(r.old)).child(number(r.new)))
-      .child(div().w(18).flex_none().pl(4).text_color(tint ?? t.dim).child(tint ? r.kind : ""));
+    return div().relative().w_full().h((end - start) * m.row).children(blocks);
+  }
+
+  /** A file's name row, or the hidden lines above a hunk or after the last one: an arrow in the numbers shows more. */
+  specialRow(r, t, m) {
+    if (r.kind === "file") return this.fileHeader(r.file, t, m, false);
+    const up = r.kind === "@";
+    return h_flex().w_full().h(m.row).flex_none().items_center().bg(t.ansi4 + "1f").text_color(t.ansi4)
+      .child(h_flex().w(m.gutters).h_full().flex_none().items_center().justify_center().bg(t.ansi4 + "26").cursor_pointer()
+        .child(svg(`mods/review/expand-${up ? "up" : "down"}.svg`).size(14).text_color(t.muted)))
+      .child(div().px(10).truncate().child(up ? r.text : ""));
   }
 
   sideRow(id, selected, t, on_click, ...children) {
