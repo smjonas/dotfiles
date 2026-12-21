@@ -21,6 +21,7 @@ Jonas's own herdr mod: a GitLab-style review of a branch's commits, with line co
 ## Checking a change
 
 From `~/.config/herdr-app/mods`, run `herdr-app check review`, then `herdr-app status` (its `errors` should be empty). Screenshots cost a lot of tokens: batch your changes first, then take one shot.
+Avoid full-screen / high resolution screenshots.
 1. Open a test tab with `herdr-app do tab.new '{"mod":"review","focus":false,"props":{"folder":…,"branch":…}}'`.
 2. `tab.select` it, run `herdr-app shot`, then select the person's tab again.
 3. Crop the image to the area you changed, and close the test tab.
