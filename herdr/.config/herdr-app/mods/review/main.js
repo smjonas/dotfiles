@@ -95,6 +95,8 @@ function diffRows(text) {
   for (const line of text.split("\n")) {
     if (line.startsWith("diff --git ")) {
       end();
+      // The previous file's last hunk ends here: its counters would read this file's ---/+++ lines as code.
+      old = next = 0;
       file = { path: line.replace(/^diff --git a\/.* b\//, ""), status: "M", add: 0, del: 0, row: rows.length };
       files.push(file);
       rows.push({ kind: "file", file });
