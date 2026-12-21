@@ -5,7 +5,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, hc, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -77,6 +77,11 @@ const kidStatus = (k, listed) => {
   const s = listed.get(k.address) ?? k.status;
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
+// The branches each agent session worked on, for the review mod's "Review changes": a label on
+// its terminal (the core keeps it), "NCP-1201,NCP-1202", oldest first. A branch joins when the
+// agent's checkout is on it while that agent works; base branches never do.
+const BRANCHES_LABEL = "review.branches";
+const BASE_BRANCHES = new Set(["dev", "main", "master"]);
 const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
   { id: "grouped", label: "Grouped by space", icon: "layers" },
@@ -128,6 +133,29 @@ export default class Agents extends View {
     const listed = new Set(list.map((a) => a.address));
     for (const [k, c] of Object.entries(this.changed)) if (!listed.has(k) && now - c.at > 30 * 86400000) delete this.changed[k];
     localStorage.setItem("changed", JSON.stringify(this.changed));
+  }
+
+  // A label written but not echoed by the core yet stays in `pendingBranches`, so a second
+  // branch right after the first doesn't replace it.
+  recordBranches(list, all, paneList) {
+    this.pendingBranches ??= new Map();
+    const branchOf = new Map(paneList.map((p) => [p.pane, p.branch]));
+    const labelOf = new Map(all.map((x) => [x.address, x.labels?.[BRANCHES_LABEL] ?? ""]));
+    for (const a of list) {
+      const label = labelOf.get(a.address) ?? "";
+      const pending = this.pendingBranches.get(a.address);
+      if (pending === label) this.pendingBranches.delete(a.address);
+      if (a.status !== "working") continue;
+      const branch = branchOf.get(a.pane);
+      if (!branch || BASE_BRANCHES.has(branch)) continue;
+      const have = (this.pendingBranches.get(a.address) ?? label).split(",").filter(Boolean);
+      if (have.includes(branch)) continue;
+      const value = [...have, branch].join(",");
+      this.pendingBranches.set(a.address, value);
+      hc(["label", a.address, `${BRANCHES_LABEL}=${value}`]).then(
+        (r) => { if (r.code !== 0) this.pendingBranches.delete(a.address); },
+        () => this.pendingBranches.delete(a.address));
+    }
   }
 
   // Keep offline pins until their terminal returns, and keep each pending until
@@ -249,6 +277,8 @@ export default class Agents extends View {
     const shown = focused()?.agent;
     const now = Date.now();
     this.track(list, now);
+    const paneList = panes();
+    this.recordBranches(list, all, paneList);
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
     const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
@@ -300,8 +330,7 @@ export default class Agents extends View {
     // A row reads "space \u00b7 detail": the detail is a tab someone named or the
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
-    // Read the pane snapshot once: every host read copies the whole list into JS.
-    const paneList = panes();
+    // Read the pane snapshot once (above): every host read copies the whole list into JS.
     const leads = leadPanes(paneList);
     const branches = new Map(paneList.map((p) => [p.pane, p.branch]));
     const repos = new Map(paneList.map((p) => [p.pane, repoOf(p.cwd)]));
