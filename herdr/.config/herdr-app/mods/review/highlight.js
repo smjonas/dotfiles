@@ -92,13 +92,14 @@ export class Colorer {
   }
 }
 
-/** One text per color group for the given lines: each line keeps that group's characters, the
- *  rest are spaces. Groups without characters are null. */
-export function colorLayers(lines) {
-  const layers = new Array(TAG + 1).fill(null);
-  lines.forEach(({ text, hl }, n) => {
+/** One text per color group for the given lines ({ text, hl, start, at } as in a chunk's Markdown):
+ *  each line keeps that group's characters, the rest are spaces. Groups without characters are
+ *  null. The characters in `picked` (a range of the Markdown) form one more group, the last. */
+export function colorLayers(lines, picked) {
+  const layers = new Array(TAG + 2).fill(null);
+  lines.forEach(({ text, hl, start, at }, n) => {
     for (let i = 0; i < text.length; i++) {
-      const g = hl?.[i] ?? 0, ch = text[i];
+      const g = picked && start + at[i + 1] > picked.start && start + at[i] < picked.end ? TAG + 1 : hl?.[i] ?? 0, ch = text[i];
       if (ch === " " || (ch >= "\udc00" && ch <= "\udfff")) continue;
       const layer = (layers[g] ??= new Array(lines.length).fill(""));
       layer[n] = layer[n].padEnd(i) + (ch >= "\ud800" && ch <= "\udbff" ? text.slice(i, i + 2) : ch);

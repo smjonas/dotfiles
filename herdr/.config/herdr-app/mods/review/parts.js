@@ -103,7 +103,7 @@ export class Chunk extends Part {
       if (k < from) continue;
       const text = r.kind === "@" || r.kind === "file" || r.kind === "more" ? "" : (r.text ?? "").slice(0, 400);
       const { md, at } = mdLine(text);
-      code.push({ text, hl: r.hl });
+      code.push({ text, hl: r.hl, start: offset, at });
       for (const i of s.byRow?.get(k) ?? []) {
         const x = s.matches[i].at, end = Math.min(x + s.length, at.length - 1);
         if (x < at.length - 1) marks.push([offset + at[x], offset + at[end], i === s.at]);
@@ -112,10 +112,12 @@ export class Chunk extends Part {
     }
     // All code of the chunk as one selectable text over the rows; every match marked, the current one stronger.
     let text = TextView.markdown("code", lines.join("  \n")).selectable(true)
-      .on_selection_change((sel) => { o.copied = sel?.text ?? null; });
+      .on_selection_change((sel, cx) => { o.copied = sel?.text ?? null; this.picked = sel?.range ?? null; cx.notify(); });
     for (const [a, b, current] of marks) text = text.highlight_range(a, b, current ? t.ansi3 + "cc" : t.ansi3 + "55");
     // Syntax colors: one text per color over the selectable text, which then draws none of its own.
-    const colors = syntaxColors(t), layers = code.some((l) => l.hl) ? colorLayers(code) : null;
+    // The theme's selection color is too close to some of them: a settled selection shows inverted.
+    const colors = [...syntaxColors(t), t.background], layers = code.some((l) => l.hl) ? colorLayers(code, this.picked) : null;
+    if (layers && this.picked) text = text.highlight_range(this.picked.start, this.picked.end, t.foreground);
     const codeBox = () => div().absolute().top((from - part.start) * m.row).left(m.gutters + 18)
       .w(Math.max(200, o.width - m.gutters - 18)).line_height(`${m.row}px`);
     return v_flex().id("chunk").relative().w_full().min_w(o.width).font_family(mono())
