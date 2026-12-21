@@ -210,7 +210,7 @@ export default class Review extends View {
     this.commits = []; this.scope = null; this.pick = null; this.anchor = null; this.files = []; this.base = []; this.longest = 0; this.gutterChars = 3;
     this.comments = []; this.placed = new Map(); this.threads = new Map(); this.diffWidth = 900; this.unfolded = new Set();
     this.parts = []; this.partByKey = new Map(); this.entities = new Map(); this.heights = new Map(); this.seq = 0; this.diffSeq = 0;
-    this.sel = null; this.busy = false; this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
+    this.sel = null; this.busy = false; this.queued = []; this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
     this.key = `review-${Math.random().toString(36).slice(2)}`;
     OWNERS.set(this.key, this);
     this.scroll = ScrollHandle.new();
@@ -237,6 +237,8 @@ export default class Review extends View {
     cx.timer.every(3000, (cx) => { this.sendWhenIdle(cx); this.watchClaude(); this.poll(cx); });
     let ticks = 0;
     cx.timer.every(50, (cx) => {
+      // Work a part asked for (see later): started here, so it belongs to the tab, not the part.
+      for (const work of this.queued.splice(0)) cx.spawn(work);
       if (this.searchTyped && Date.now() - this.searchTyped > 150) { this.searchTyped = 0; this.find(this.searchInput.value(), cx); }
       if (this.dirty) { this.rebuild(cx); cx.notify(); return; }
       // The sticky file name follows the scroll position; redraw only when the file at the top changes.
@@ -412,12 +414,12 @@ export default class Review extends View {
   setPick(pick, cx) {
     if (pick && this.pick && pick.newest === this.pick.newest && pick.oldest === this.pick.oldest) return;
     this.pick = pick; this.loading = true; this.invalidate();
-    // Owned by the tab: a commit link in a thread calls this with the thread's cx, and the new diff may drop that thread.
-    cx.spawn(async () => {
+    // A commit link in a thread calls this, and the new diff may drop that thread.
+    this.later(async () => {
       try { await this.loadDiff(); await this.placeComments(); this.error = null; }
       catch (e) { this.error = String(e.message ?? e); }
       finally { this.loading = false; this.invalidate(); }
-    }, { owner: this });
+    });
   }
 
   async loadDiff() {
@@ -887,10 +889,8 @@ export default class Review extends View {
   act(args, cx, after) {
     if (this.busy) return;
     this.busy = true; this.note = null; this.invalidate();
-    // Owned by the tab: cx is often a comment box's, which closes when the comment is saved, and
-    // work it owns (even a plain promise's calls) would end with it, leaving "Saving…" for good.
-    // Nothing here needs a cx: the tab's timer redraws.
-    cx.spawn(async () => {
+    // cx is often a comment box's, which closes once the comment is saved.
+    this.later(async () => {
       try {
         await cli(args, this.where);
         after?.();
@@ -900,8 +900,12 @@ export default class Review extends View {
       } finally {
         this.busy = false; this.invalidate();
       }
-    }, { owner: this });
+    });
   }
+
+  /** Async work asked for from a part's handler: the tab's timer starts it within 50 ms, so it
+   *  belongs to the tab and goes on when the part (a comment box that closes) is released. */
+  later(work) { this.queued.push(work); }
 
   save(text, kind, cx, done) {
     const sel = this.sel;
