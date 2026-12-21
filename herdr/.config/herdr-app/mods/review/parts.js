@@ -115,9 +115,8 @@ export class Chunk extends Part {
       .on_selection_change((sel, cx) => { o.copied = sel?.text ?? null; this.picked = sel?.range ?? null; cx.notify(); });
     for (const [a, b, current] of marks) text = text.highlight_range(a, b, current ? t.ansi3 + "cc" : t.ansi3 + "55");
     // Syntax colors: one text per color over the selectable text, which then draws none of its own.
-    // The theme's selection color is too close to some of them: a settled selection shows inverted.
-    const colors = [...syntaxColors(t), t.background], layers = code.some((l) => l.hl) ? colorLayers(code, this.picked) : null;
-    if (layers && this.picked) text = text.highlight_range(this.picked.start, this.picked.end, t.foreground);
+    // The theme's selection color is too close to some of them: settled, the selection is plain text.
+    const colors = [...syntaxColors(t), t.foreground], layers = code.some((l) => l.hl) ? colorLayers(code, this.picked) : null;
     const codeBox = () => div().absolute().top((from - part.start) * m.row).left(m.gutters + 18)
       .w(Math.max(200, o.width - m.gutters - 18)).line_height(`${m.row}px`);
     return v_flex().id("chunk").relative().w_full().min_w(o.width).font_family(mono())
