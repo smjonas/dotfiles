@@ -847,6 +847,18 @@ export default class Review extends View {
   }
 
   /** Puts the next (by 1) or previous (by -1) file's name at the top. */
+  /** To the start (gg) or the very end (G) of the diff. */
+  jumpToEdge(end, cx) {
+    if (!this.m || !this.parts.length) return;
+    this.chosen = null;
+    let total = 0;
+    for (const p of this.parts) total += this.partHeight(p);
+    this.pin(end ? Math.max(0, total - (this.scroll.viewport_size().height || 600)) : 0);
+    // The empty marker after the last part: showing it shows the end.
+    this.scroll.scroll_to_item(end ? this.parts.length : 0);
+    cx.notify();
+  }
+
   stepFile(by, cx) {
     if (!this.files.length) return;
     const at = this.files.indexOf(this.chosen?.file ?? this.stuck?.file ?? this.topFile()?.file);
@@ -889,7 +901,7 @@ export default class Review extends View {
 
   /** The keyboard shortcuts, under the header (the keyboard icon or ?). */
   keysPanel(t) {
-    const KEYS = [["n / p", "Next / previous comment"], ["u", "Next comment with new replies"], ["] / [", "Next / previous file"],
+    const KEYS = [["n / p", "Next / previous comment"], ["u", "Next comment with new replies"], ["] / [", "Next / previous file"], ["gg / G", "Start / end of the diff"],
       ["r", "Reply to the current comment"], ["e", "Edit the current comment"], ["o", "Open the line under the pointer in Neovim"],
       ["/ or Ctrl+F", "Find in the diff"], ["Ctrl+C", "Copy the selected text"], ["Ctrl+Enter", "Save a comment or reply"], ["Esc", "Cancel, close"], ["?", "Show or hide this list"]];
     return v_flex().absolute().top(44).right(14).w(420).p(10).gap(2).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_lg().text_size(12)
@@ -1298,6 +1310,9 @@ export default class Review extends View {
         else if (key === "n" || key === "p") this.stepThread(key === "n" ? 1 : -1, cx);
         else if (key === "]" || key === "[") this.stepFile(key === "]" ? 1 : -1, cx);
         else if (key === "u") this.nextUnread(cx);
+        else if (key === "G" || (key === "g" && e.modifiers.shift)) this.jumpToEdge(true, cx);
+        else if (key === "g" && Date.now() - (this.lastG ?? 0) < 500) { this.lastG = 0; this.jumpToEdge(false, cx); }
+        else if (key === "g") this.lastG = Date.now();
         else if ((key === "r" || key === "e") && this.threads.has(this.currentThread)) { this.request = { id: this.currentThread, action: key }; this.invalidate({ ids: [this.currentThread] }); this.now(cx); }
         else if (key === "o") this.openInEditor();
         else if (key === "?" || (key === "/" && e.modifiers.shift)) { this.keysOpen = !this.keysOpen; cx.notify(); }
@@ -1365,7 +1380,7 @@ export default class Review extends View {
             const w = sz.width / (settings().zoom ?? 1);
             if (Math.abs(w - this.diffWidth) > 1) { this.diffWidth = w; cx.notify(); }
           })
-          .child(v_flex().id("review-diff").size_full().overflow_scroll().track_scroll(this.scroll).children(this.parts.map((p) => p.entity)))
+          .child(v_flex().id("review-diff").size_full().overflow_scroll().track_scroll(this.scroll).children(this.parts.map((p) => p.entity)).child(div().flex_none().h(1)))
           .child(Scrollbar.new("review-diff").absolute().inset_0())
           .when(Boolean(this.stuck?.sticky), (e) => e.child(div().absolute().top(0).left(0).right(0).child(this.fileHeader(this.stuck.file, t, m, true))))
           .when(!this.files.length && !this.loading, (e) => e.child(div().absolute().top(10).px(14).text_color(t.dim).child("No changes.")))
