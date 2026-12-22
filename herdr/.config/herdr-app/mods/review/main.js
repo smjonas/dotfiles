@@ -80,7 +80,10 @@ function movedLine(diff, line) {
 }
 
 // The diff was laid out like the Changes panel's: rows 1.8 × the font size, characters 0.64 ×.
-const rowHeight = (size) => Math.ceil(size * 1.8), charWidth = (size) => size * 0.64;
+// A row is whole screen pixels: the code text rounds each line to them, the row tints don't, so at
+// a zoom like 1.1 (a 25 px row is 27.5) the text drifted half a pixel a line below its tint.
+const rowHeight = (size, zoom = settings().zoom ?? 1) => Math.ceil(size * 1.8 * zoom) / zoom;
+const charWidth = (size) => size * 0.64;
 // Text draws a tab as nothing: pad each to the next 4-column stop.
 const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
 
