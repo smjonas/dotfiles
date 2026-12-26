@@ -9,7 +9,8 @@ deps A B, deps A..B  from A to B
 deps A...B           from where B left A to B
 deps -c COMMIT       what one commit changed (for a merge: everything it brought in)
 deps -v              every use, with file and line, and nothing condensed
-deps --json          for programs; also has every module, package and dependency, as "tree"
+deps --json          for programs; also has every module, package and dependency, and the
+                     cycles between packages, as "tree"
 ```
 
 Reads the sources from git, so nothing is compiled or checked out. Uncommitted changes don't count.

@@ -251,7 +251,7 @@ def compare(base, head, depth=DEPTH, cache=None):
             "groups": len(new_groups), "dependencies": len(after)}
 
 
-# --- the project as a tree: modules, their groups, and what those use ---
+# --- the whole project: modules, their groups, and what those use ---
 
 def module_paths(sources):
     """{class: its module's path}: the folder src/main/java is in ("" for the repository itself)."""
@@ -273,6 +273,41 @@ def levels(modules, edges):
     for m in sorted(modules):
         level(m, {m})
     return found
+
+
+def cycles(before, after):
+    """How many nodes were and are in a cycle, and the ones that new edges close: each as the shortest
+    way around, [a, b, ..., the last one before a], with a → b new."""
+    def way(uses, start, end):  # the shortest, without `end` itself
+        came, queue = {start: None}, [start]
+        for at in queue:
+            for x in sorted(uses[at]):
+                if x == end:
+                    path = [at]
+                    while came[path[-1]] is not None:
+                        path.append(came[path[-1]])
+                    return path[::-1]
+                if x not in came:
+                    came[x] = at
+                    queue.append(x)
+        return None
+
+    def adjacent(edges):
+        uses = defaultdict(set)
+        for a, b in edges:
+            uses[a].add(b)
+        return uses
+
+    def inside(uses):
+        return sum(1 for n in list(uses) if way(uses, n, n))
+
+    was, now, closed = adjacent(before), adjacent(after), []
+    paths = [(a, way(now, b, a)) for a, b in sorted(after - before)]
+    # A longer way around through all of a shorter cycle says nothing more
+    for cycle in sorted(([a, *path] for a, path in paths if path), key=lambda c: (len(c), c)):
+        if not any(set(c) <= set(cycle) for c in closed):
+            closed.append(cycle)
+    return {"before": inside(was), "after": inside(now), "new": closed}
 
 
 def tree(base, head, depth=DEPTH, cache=None):
@@ -297,12 +332,12 @@ def tree(base, head, depth=DEPTH, cache=None):
         for a, b in uses:
             if where[a] != where[b]:
                 edges[where[a], where[b]].append((a, b))
-    files = defaultdict(list)
+    changed = Counter()
     fields = git("diff", "--no-renames", "--name-status", "-z", base, head).decode(errors="replace").split("\0")
-    for status, path in zip(fields[::2], fields[1::2]):
+    for path in fields[1::2]:
         side, where = (new, new_nodes) if path in new else (old, old_nodes)
         if path in side:
-            files[where[class_name(path, side[path])]].append({"path": path, "status": status})
+            changed[where[class_name(path, side[path])]] += 1
 
     all_modules = set(old_modules.values()) | set(new_modules.values())
     module_edges = {(a[0], b[0]) for a, b in after if a[0] != b[0]}
@@ -344,9 +379,9 @@ def tree(base, head, depth=DEPTH, cache=None):
         out.append({
             "id": m, "name": module_name(m), "level": level[m], "helper": m in helper,
             "state": state(m in old_modules.values(), m in new_modules.values()),
-            "classes": sum(sizes[n] for n in inside), "changed": sum(len(files[n]) for n in inside),
+            "classes": sum(sizes[n] for n in inside), "changed": sum(changed[n] for n in inside),
             "groups": [{"id": key(n), "group": n[1], "name": group_name(n[1]),
-                        "state": state(old_sizes[n], sizes[n]), "classes": sizes[n], "files": files[n]} for n in inside]})
+                        "state": state(old_sizes[n], sizes[n]), "classes": sizes[n], "changed": changed[n]} for n in inside]})
     edges = []
     for a, b in sorted(before.keys() | after.keys()):
         s = state((a, b) in before, (a, b) in after)
@@ -355,7 +390,9 @@ def tree(base, head, depth=DEPTH, cache=None):
         edges.append({"from": key(a), "to": key(b), "state": s, "count": len(before[a, b] if s == "removed" else after[a, b]),
                       "both": s != "removed" and bool(after.get((b, a))), "shared": b in shared or b[0] in helper,
                       "uses": places(pairs, old_uses if s == "removed" else new_uses)})
-    return {"modules": out, "edges": edges}
+    found = cycles(set(before), set(after))
+    found["new"] = [[key(n) for n in c] for c in found["new"]]
+    return {"modules": out, "edges": edges, "cycles": found}
 
 
 # --- output ---
