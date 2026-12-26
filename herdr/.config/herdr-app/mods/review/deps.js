@@ -1,11 +1,13 @@
-// The dependencies between packages that the shown commits add or remove, above the diff: one line,
-// and on a click their graph (placed by graph.js), down to the lines that use the other package. What
-// counts as new, shared or two-way is up to `deps` (~/dotfiles/deps), which reads the Java sources from git.
+// Where the shown commits land in the project, above the diff: one line, and on a click the project
+// as a tree (tree.js) or the dependencies they add or remove as a graph (placed by graph.js), both down
+// to the lines that use the other package. What counts as new, shared or two-way is up to `deps`
+// (~/dotfiles/deps), which reads the Java sources from git.
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { exec, settings } from "herdr";
 import { arrowPaths, label, layoutGraph, NAME, PARENT } from "./graph.js";
 import { badge, button, mono, plural } from "./parts.js";
+import { treeView } from "./tree.js";
 
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 // Uses shown per dependency.
@@ -30,8 +32,7 @@ const idOf = (d) => `${d.from}>${d.to}`;
 /** The line's numbers, as `deps` prints them (a new package's dependencies are all new, so it counts
  *  as one, except where two packages use each other), and the graph's arrows: { id, from, to, kind:
  *  "new" | "removed" | "existing", both, shared, uses, notes }. An existing one is the way back of a new one. */
-export function arrange({ added, removed }) {
-  if (!added.length && !removed.length) return null;
+export function arrange({ added, removed, tree }) {
   const packages = [...new Set(added.flatMap((d) => d.new_group))].sort();
   const rest = added.filter((d) => !d.new_group.length || d.reverse);
   const arrows = [
@@ -44,21 +45,24 @@ export function arrange({ added, removed }) {
     const back = { from: d.to, to: d.from };
     if (d.reverse && !ids.has(idOf(back))) arrows.push({ ...back, id: idOf(back), kind: "existing", both: true, shared: false, uses: d.reverse_uses, notes: ["was there before"] });
   }
-  return { list: rest.filter((d) => !d.shared).sort((x, y) => (y.reverse > 0) - (x.reverse > 0)), packages, shared: rest.filter((d) => d.shared), removed, arrows };
+  return { list: rest.filter((d) => !d.shared).sort((x, y) => (y.reverse > 0) - (x.reverse > 0)), packages, shared: rest.filter((d) => d.shared), removed, arrows, tree };
 }
 
 const arrowText = (d) => `${d.from} → ${d.to}`;
 const last = (name) => name.split(".").pop();
 
 /** The line: what's new, most notable first, and whether it's worth more than a grey line. */
-function summary({ list, packages, shared, removed }) {
+function summary({ list, packages, shared, removed, tree }) {
+  const touched = tree.modules.filter((m) => m.changed), fresh = tree.modules.filter((m) => m.state === "new").length;
   const text = [
-    list.length && (list.length === 1 ? `New dependency: ${arrowText(list[0])}` : `${list.length} new dependencies: ${arrowText(list[0])}, …`),
+    touched.length === 1 ? `Changes ${touched[0].name}` : `Changes ${touched.length} modules${fresh ? `, ${fresh} new` : ""}`,
+    list.length && (list.length === 1 ? `new dependency ${arrowText(list[0])}` : `${list.length} new dependencies: ${arrowText(list[0])}, …`),
     packages.length && (packages.length === 1 ? `new package ${packages[0]}` : `${packages.length} new packages`),
     shared.length && (list.length ? `${shared.length} on shared helpers` : `${plural(shared.length, "new dependency", "new dependencies")} on shared helpers`),
     removed.length && `${removed.length} removed`,
+    !list.length && !packages.length && !shared.length && !removed.length && "no new dependencies",
   ].filter(Boolean).join(" · ");
-  return { text: text[0].toUpperCase() + text.slice(1), notable: list.length + packages.length > 0, both: new Set(list.filter((d) => d.reverse).map((d) => [d.from, d.to].sort().join())).size };
+  return { text, notable: list.length + packages.length > 0, both: new Set(list.filter((d) => d.reverse).map((d) => [d.from, d.to].sort().join())).size };
 }
 
 /** The arrows shown: without those to shared helpers, unless asked for or there are no others. */
@@ -88,7 +92,7 @@ export function depsBar(tab, t) {
     // Not over the diff: the o key must not open the line the pointer was on before.
     .on_mouse_move(() => { tab.hover = null; })
     .child(h_flex().id("deps-line").min_h(30).px(14).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
-      .tooltip("Dependencies between packages (d)")
+      .tooltip("Where this lands in the project (d)")
       .on_click((_e, cx) => { tab.depsOpen = !tab.depsOpen; cx.notify(); })
       .child(div().w(10).flex_none().text_color(t.muted).child(tab.depsOpen ? "▾" : "▸"))
       .child(div().min_w(0).truncate().text_color(notable ? t.foreground : t.muted).when(notable, (e) => e.font_semibold()).child(text))
@@ -98,10 +102,15 @@ export function depsBar(tab, t) {
 
 const colorOf = (e, t) => (e.both ? t.ansi3 : e.kind === "removed" ? t.ansi1 : t.ansi2);
 
+const viewButton = (tab, t) => button("deps-view", tab.depsView === "graph" ? "Show the tree" : "Show the graph", t,
+  (_e, cx) => { tab.depsView = tab.depsView === "graph" ? "tree" : "graph"; cx.notify(); }, { tip: "The project as a tree, or only the changed dependencies as a graph" });
+
 function panel(tab, t) {
+  const drawable = tab.deps.arrows.length > 0;
+  if (tab.depsView !== "graph" || !drawable) return treeView(tab, t, drawable ? viewButton(tab, t) : null);
   const g = graphOf(tab);
   if (!g.edges) {
-    return div().px(32).pb(8).text_size(12).text_color(t.muted)
+    return h_flex().px(32).pb(8).gap(14).items_center().text_size(12).text_color(t.muted).child(viewButton(tab, t))
       .child(`${g.count} dependencies are too many to draw. In a terminal: deps ${tab.view.a.slice(0, 10)} ${tab.view.b.slice(0, 10)}`);
   }
   const helpers = tab.deps.arrows.filter((e) => e.shared).length, choice = helpers > 0 && helpers < tab.deps.arrows.length;
@@ -112,7 +121,8 @@ function panel(tab, t) {
       .children(kinds.filter(([on]) => on).map(([, name, color]) => h_flex().gap(5).items_center().child(div().w(14).h(2).bg(color)).child(name)))
       .child(div().flex_1().min_w(0).truncate().child("An arrow points to the package that is used. Click its number for the classes, or a box for its arrows."))
       .when(choice, (e) => e.child(button("deps-shared", `${tab.depsShared ? "Hide" : "Show"} ${plural(helpers, "arrow")} to shared helpers`, t,
-        (_e, cx) => { tab.depsShared = !tab.depsShared; tab.depsPick = null; cx.notify(); }, { tip: "Packages that many others use, such as domain.enums or util.retry" }))))
+        (_e, cx) => { tab.depsShared = !tab.depsShared; tab.depsPick = null; cx.notify(); }, { tip: "Packages that many others use, such as domain.enums or util.retry" })))
+      .child(viewButton(tab, t)))
     .child(h_flex().h(height).items_start().border_t(1).border_color(t.border)
       .child(div().id("deps-graph").flex_1().min_w(0).h_full().overflow_scroll().bg(t.background)
         .on_click((_e, cx) => { if (tab.depsPick) { tab.depsPick = null; cx.notify(); } })

@@ -24,6 +24,8 @@ SPLIT_ABOVE = 400  # a group with more classes than this is split one part furth
 # A package used by at least this many others, and by this many times more than it uses itself, is a
 # shared helper (domain.datatypes, util.retry): one more user of it is hardly news.
 SHARED_USERS, SHARED_RATIO = 8, 5
+# The same for a whole module. There are fewer of them, so the bar is lower.
+SHARED_MODULE_USERS, SHARED_MODULE_RATIO = 6, 2
 EVIDENCE = 3       # places shown per dependency without -v
 
 # What can hold a class name that isn't code. Blanked out, keeping the line breaks.
@@ -249,6 +251,113 @@ def compare(base, head, depth=DEPTH, cache=None):
             "groups": len(new_groups), "dependencies": len(after)}
 
 
+# --- the project as a tree: modules, their groups, and what those use ---
+
+def module_paths(sources):
+    """{class: its module's path}: the folder src/main/java is in ("" for the repository itself)."""
+    return {class_name(p, s): ("/" + p).split("/" + SOURCES)[0].strip("/") for p, s in sources.items()}
+
+
+def levels(modules, edges):
+    """{module: how many steps down it has something to use}: 0 uses no other module."""
+    uses, found = defaultdict(set), {}
+    for a, b in edges:
+        uses[a].add(b)
+
+    def level(m, above):
+        if m not in found:
+            below = [level(x, above | {m}) for x in sorted(uses[m]) if x not in above]
+            found[m] = 1 + max(below, default=-1)
+        return found[m]
+
+    for m in sorted(modules):
+        level(m, {m})
+    return found
+
+
+def tree(base, head, depth=DEPTH, cache=None):
+    """Every module, users above what they use, with its groups, and every dependency between groups:
+    what the commits changed in them, and what was there before."""
+    cache = {} if cache is None else cache
+    sides = []
+    old, new = read_sources(base, cache), read_sources(head, cache)
+    for sources in (old, new):
+        uses, classes = class_uses(sources)
+        sides.append((sources, uses, classes, module_paths(sources)))
+    (_, old_uses, old_classes, old_modules), (_, new_uses, new_classes, new_modules) = sides
+    groups = Groups(Counter(old_classes.values()) | Counter(new_classes.values()), depth)
+
+    def nodes(classes, modules):
+        of = {p: groups.of(p) for p in set(classes.values())}
+        return {name: (modules[name], of[p]) for name, p in classes.items()}
+
+    old_nodes, new_nodes = nodes(old_classes, old_modules), nodes(new_classes, new_modules)
+    before, after = defaultdict(list), defaultdict(list)
+    for uses, where, edges in ((old_uses, old_nodes, before), (new_uses, new_nodes, after)):
+        for a, b in uses:
+            if where[a] != where[b]:
+                edges[where[a], where[b]].append((a, b))
+    files = defaultdict(list)
+    fields = git("diff", "--no-renames", "--name-status", "-z", base, head).decode(errors="replace").split("\0")
+    for status, path in zip(fields[::2], fields[1::2]):
+        side, where = (new, new_nodes) if path in new else (old, old_nodes)
+        if path in side:
+            files[where[class_name(path, side[path])]].append({"path": path, "status": status})
+
+    all_modules = set(old_modules.values()) | set(new_modules.values())
+    module_edges = {(a[0], b[0]) for a, b in after if a[0] != b[0]}
+    level = levels(all_modules, module_edges)
+    used_by, using = Counter(b for _, b in module_edges), Counter(a for a, _ in module_edges)
+    tops = {m.split("/")[0] for m in all_modules}
+    parent = tops.pop() if len(tops) == 1 and len(all_modules) > 1 else None
+
+    def module_name(m):
+        if m == parent or not m:
+            return (m or "(repository)") + (" (app)" if len(all_modules) > 1 and not used_by[m] else "")
+        return m[len(parent) + 1:] if parent else m
+
+    # A helper group is one in the whole project's terms, or lies in a helper module
+    helper = {m for m in all_modules if used_by[m] >= SHARED_MODULE_USERS and used_by[m] >= SHARED_MODULE_RATIO * using[m]}
+    users, used = Counter(b for _, b in before), Counter(a for a, _ in before)
+    shared = {n for n, k in users.items() if k >= SHARED_USERS and k >= SHARED_RATIO * used[n]}
+    old_sizes, sizes = Counter(old_nodes.values()), Counter(new_nodes.values())
+    key = lambda node: f"{node[0]}:{node[1]}"
+
+    def state(there_before, there_now):
+        return "same" if there_before and there_now else "new" if there_now else "removed"
+
+    def places(pairs, uses):
+        return [{"class": groups.short(a), "uses": groups.short(b), "path": uses[a, b][0], "line": uses[a, b][1]}
+                for a, b in sorted(pairs)]
+
+    out = []
+    for m in sorted(all_modules, key=lambda m: (-level[m], module_name(m))):
+        inside = sorted({n for n in sizes.keys() | old_sizes.keys() if n[0] == m})
+        start = shared_prefix(Counter({n[1]: sizes[n] or old_sizes[n] for n in inside if n[1] != "(root)"}))
+
+        def group_name(g):
+            parts = g.split(".")
+            if parts == start:  # the package the others are in
+                return parts[-1] + (" (top level)" if len(inside) > 1 else "")
+            return ".".join(parts[len(start):]) if parts[:len(start)] == start else g
+
+        out.append({
+            "id": m, "name": module_name(m), "level": level[m], "helper": m in helper,
+            "state": state(m in old_modules.values(), m in new_modules.values()),
+            "classes": sum(sizes[n] for n in inside), "changed": sum(len(files[n]) for n in inside),
+            "groups": [{"id": key(n), "group": n[1], "name": group_name(n[1]),
+                        "state": state(old_sizes[n], sizes[n]), "classes": sizes[n], "files": files[n]} for n in inside]})
+    edges = []
+    for a, b in sorted(before.keys() | after.keys()):
+        s = state((a, b) in before, (a, b) in after)
+        # Of a dependency that was there before, only what the commits add to it
+        pairs = before[a, b] if s == "removed" else [p for p in after[a, b] if s == "new" or p not in old_uses]
+        edges.append({"from": key(a), "to": key(b), "state": s, "count": len(before[a, b] if s == "removed" else after[a, b]),
+                      "both": s != "removed" and bool(after.get((b, a))), "shared": b in shared or b[0] in helper,
+                      "uses": places(pairs, old_uses if s == "removed" else new_uses)})
+    return {"modules": out, "edges": edges}
+
+
 # --- output ---
 
 def count(n, one, many=None):
@@ -350,7 +459,11 @@ def main():
     try:
         if args.repo:
             os.chdir(args.repo)
-        result = compare(*commits(args), args.depth)
+        base, head = commits(args)
+        cache = {}
+        result = compare(base, head, args.depth, cache)
+        if args.json:
+            result["tree"] = tree(base, head, args.depth, cache)
     except (GitError, OSError) as e:
         sys.exit(f"deps: {e}")
     if args.json:
