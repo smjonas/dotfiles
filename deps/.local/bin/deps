@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""deps: which dependencies between a Java project's packages are new or gone between two commits.
+
+  deps                 the current branch, since it left origin's dev, main or master
+  deps A B, deps A..B  from A to B
+  deps A...B           from where B left A to B
+  deps -c COMMIT       what one commit changed (for a merge: everything it brought in)
+
+Reads the sources from git (src/main/java), so nothing has to be compiled or checked out.
+Packages are compared in groups, see README.md.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+
+BASE_BRANCHES = ["origin/dev", "origin/main", "origin/master"]
+SOURCES = "src/main/java/"
+DEPTH = 2          # name parts of a group, after the prefix all packages share
+SPLIT_ABOVE = 400  # a group with more classes than this is split one part further
+# A package used by at least this many others, and by this many times more than it uses itself, is a
+# shared helper (domain.datatypes, util.retry): one more user of it is hardly news.
+SHARED_USERS, SHARED_RATIO = 8, 5
+EVIDENCE = 3       # places shown per dependency without -v
+
+# What can hold a class name that isn't code. Blanked out, keeping the line breaks.
+NOT_CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'', re.S)
+PACKAGE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.M)
+IMPORT = re.compile(r"^[ \t]*import\s+(?:static\s+)?([\w.]+?)(\.\*)?\s*;", re.M)
+QUALIFIED = re.compile(r"(?<![\w.])[a-z_]\w*(?:\.[a-z_]\w*)+\.[A-Z]\w*")
+WORD = re.compile(r"\b[A-Z]\w*")
+
+
+class GitError(Exception):
+    pass
+
+
+def git(*args, data=None):
+    p = subprocess.run(["git", *args], input=data, capture_output=True)
+    if p.returncode:
+        raise GitError(p.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
+    return p.stdout
+
+
+def text(*args):
+    return git(*args).decode(errors="replace").strip()
+
+
+def commit(rev):
+    return text("rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}")
+
+
+def resolve(rev):
+    try:
+        return commit(rev)
+    except GitError:
+        raise GitError(f"no such commit: {rev}")
+
+
+# --- reading a commit's sources ---
+
+class Source:
+    """One file: its package, and the names it uses as (kind, name, line)."""
+
+    def __init__(self, content):
+        code = NOT_CODE.sub(lambda m: "\n" * m[0].count("\n") or " ", content)
+        package = PACKAGE.search(code)
+        self.package = package[1] if package else ""
+        self.uses, end = [], package.end() if package else 0
+        for m in IMPORT.finditer(code):
+            line = code.count("\n", 0, m.start(1)) + 1
+            self.uses.append(("star" if m[2] else "name", m[1], line))
+            end = m.end()
+        body = code[end:]
+        first = code.count("\n", 0, end) + 1
+        for m in QUALIFIED.finditer(body):
+            self.uses.append(("name", m[0], first + body.count("\n", 0, m.start())))
+        stars = any(kind == "star" for kind, _, _ in self.uses)
+        self.words = set(WORD.findall(body)) if stars else set()
+
+
+def read_sources(rev, cache):
+    """{path: Source} of the commit's main Java files. `cache` (by blob) makes a second commit cheap."""
+    blobs = {}
+    for entry in git("ls-tree", "-r", "-z", "--full-tree", rev).decode(errors="replace").split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path.endswith(".java") and SOURCES in "/" + path and not path.endswith(("package-info.java", "module-info.java")):
+            blobs[path] = meta.split()[2]
+    missing = sorted(set(blobs.values()) - cache.keys())
+    out, at = git("cat-file", "--batch", data="\n".join(missing).encode() + b"\n") if missing else b"", 0
+    for sha in missing:
+        head = out.index(b"\n", at)
+        size = int(out[at:head].split()[2])
+        cache[sha] = Source(out[head + 1:head + 1 + size].decode(errors="replace"))
+        at = head + 1 + size + 1
+    return {path: cache[sha] for path, sha in blobs.items()}
+
+
+def class_name(path, source):
+    name = os.path.basename(path)[:-len(".java")]
+    return f"{source.package}.{name}" if source.package else name
+
+
+def class_uses(sources):
+    """{(user class, used class): (path, line)} within the project, across packages; the first place counts."""
+    packages, classes = defaultdict(set), {}
+    for path, s in sources.items():
+        name = class_name(path, s)
+        classes[name] = s.package
+        packages[s.package].add(name.rpartition(".")[2])
+
+    def owner(name):  # the file's class for a nested class or a static member
+        while name and name not in classes:
+            name = name.rpartition(".")[0]
+        return name
+
+    found = {}
+    for path, s in sources.items():
+        user = class_name(path, s)
+        for kind, name, line in s.uses:
+            if kind == "star" and name in packages:
+                used = [f"{name}.{c}" for c in packages[name] & s.words]
+            else:
+                used = [owner(name)]
+            for u in used:
+                if u and classes[u] != s.package:
+                    found.setdefault((user, u), (path, line))
+    return found, classes
+
+
+# --- groups ---
+
+def shared_prefix(packages):
+    """The name parts that (nearly) all classes' packages start with; a stray package doesn't count."""
+    prefix, total = [], sum(packages.values())
+    while total:
+        parts = Counter()
+        for p, n in packages.items():
+            split = p.split(".")
+            if split[:len(prefix)] == prefix and len(split) > len(prefix):
+                parts[split[len(prefix)]] += n
+        best = parts.most_common(1)
+        if not best or best[0][1] < 0.95 * total:
+            break
+        prefix.append(best[0][0])
+    return prefix
+
+
+class Groups:
+    def __init__(self, packages, depth):
+        self.prefix, self.depth, self.sizes = shared_prefix(packages), depth, Counter()
+        for p, n in packages.items():
+            parts = self.parts(p)
+            for i in range(1, len(parts) + 1):
+                self.sizes[tuple(parts[:i])] += n
+
+    def parts(self, package):
+        parts = package.split(".")
+        n = len(self.prefix)
+        return parts[n:] if parts[:n] == self.prefix else parts
+
+    def of(self, package):
+        parts = self.parts(package)
+        n = self.depth
+        while n < len(parts) and self.sizes[tuple(parts[:n])] > SPLIT_ABOVE:
+            n += 1
+        return ".".join(parts[:n]) or "(root)"
+
+    def short(self, name):
+        return ".".join(self.parts(name))
+
+
+def group_edges(uses, classes, groups):
+    """{(from group, to group): [(user, used)]}"""
+    edges = defaultdict(list)
+    of = {p: groups.of(p) for p in set(classes.values())}
+    for user, used in uses:
+        a, b = of[classes[user]], of[classes[used]]
+        if a != b:
+            edges[a, b].append((user, used))
+    return edges
+
+
+# --- comparing two commits ---
+
+def renames(base, head, old, new):
+    """{old class: new class} for the files git sees as moved."""
+    moved = {}
+    fields = git("diff", "-M", "--diff-filter=R", "--name-status", "-z", base, head).decode(errors="replace").split("\0")
+    for _, a, b in zip(fields[::3], fields[1::3], fields[2::3]):
+        if a in old and b in new:
+            moved[class_name(a, old[a])] = class_name(b, new[b])
+    return moved
+
+
+def module(group):
+    return group.split(".")[0]
+
+
+def compare(base, head, depth=DEPTH, cache=None):
+    cache = {} if cache is None else cache
+    old, new = read_sources(base, cache), read_sources(head, cache)
+    (old_uses, old_classes), (new_uses, new_classes) = class_uses(old), class_uses(new)
+    # One grouping for both commits, by the larger count, so a split can't differ between them
+    groups = Groups(Counter(old_classes.values()) | Counter(new_classes.values()), depth)
+    before = group_edges(old_uses, old_classes, groups)
+    after = group_edges(new_uses, new_classes, groups)
+    old_groups = {groups.of(p) for p in old_classes.values()}
+    new_groups = {groups.of(p) for p in new_classes.values()}
+    old_modules = {(module(a), module(b)) for a, b in before}
+    users, used = Counter(b for _, b in before), Counter(a for a, _ in before)
+    shared = {g for g, n in users.items() if n >= SHARED_USERS and n >= SHARED_RATIO * used[g]}
+    moved = renames(base, head, old, new)
+    carried = {(moved.get(a, a), moved.get(b, b)) for a, b in old_uses}
+
+    def describe(edge, edges, uses, others):
+        a, b = edge
+        parent = a.rpartition(".")[0]
+        return {
+            "from": a, "to": b,
+            "uses": [{"class": groups.short(x), "uses": groups.short(y), "path": uses[x, y][0], "line": uses[x, y][1]}
+                     for x, y in sorted(edges[edge])],
+            "reverse": len(others.get((b, a), [])),
+            "siblings": sorted(x for x, y in others
+                               if y == b and x != a and parent and x.rpartition(".")[0] == parent),
+        }
+
+    added = []
+    for edge in sorted(after.keys() - before.keys()):
+        a, b = edge
+        added.append({**describe(edge, after, new_uses, after),
+                      "new_group": [g for g in edge if g not in old_groups],
+                      "first_between_modules": module(a) != module(b) and (module(a), module(b)) not in old_modules,
+                      "shared": b in shared and (b, a) not in after,
+                      "moved": all(pair in carried for pair in after[edge])})
+    removed = [{**describe(edge, before, old_uses, after), "gone_group": [g for g in edge if g not in new_groups]}
+               for edge in sorted(before.keys() - after.keys())]
+    return {"base": base, "head": head, "prefix": ".".join(groups.prefix), "added": added, "removed": removed,
+            "groups": len(new_groups), "dependencies": len(after)}
+
+
+# --- output ---
+
+def count(n, one, many=None):
+    return f"{n} {one if n == 1 else many or one + 's'}"
+
+
+def notes(d):
+    out = []
+    if d["moved"]:
+        out.append("only moved: these classes used each other before")
+    if d["new_group"]:
+        out.append("new package: " + ", ".join(d["new_group"]))
+    if d["reverse"]:
+        out.append(f"goes both ways: {count(d['reverse'], 'use')} in the other direction")
+    if d["first_between_modules"]:
+        out.append(f"first link from {module(d['from'])} to {module(d['to'])}")
+    if d["siblings"]:
+        names = [s.rpartition(".")[2] for s in d["siblings"]]
+        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        out.append(f"{', '.join(names[:3])}{more} next to it already {'does' if len(names) == 1 else 'do'}")
+    return out
+
+
+def render_added(d, verbose, c):
+    """A dependency in full: what is notable about it and which classes are behind it."""
+    lines = [c("32", f"+ {d['from']} → {d['to']}") + c("2", f"  ({count(len(d['uses']), 'use')})")]
+    lines += [c("33", f"    {n}") for n in notes(d)]
+    shown = d["uses"] if verbose else d["uses"][:EVIDENCE]
+    for u in shown:
+        lines.append(f"    {u['class'].rpartition('.')[2]} uses {u['uses'].rpartition('.')[2]}")
+        if verbose:
+            lines.append(c("2", f"      {u['path']}:{u['line']}"))
+    if len(shown) < len(d["uses"]):
+        lines.append(c("2", f"    … {len(d['uses']) - len(shown)} more (-v)"))
+    return lines
+
+
+def render(result, verbose, color):
+    c = (lambda code, s: f"\033[{code}m{s}\033[0m") if color else (lambda code, s: s)
+    lines, added = [], result["added"]
+    if not verbose:
+        # A new package's own dependencies are all new: one block for them. What starts to use it is
+        # part of that block too, unless the two now use each other.
+        for g in sorted({g for d in added for g in d["new_group"]}):
+            uses = [d["to"] for d in added if d["from"] == g]
+            users = [d["from"] for d in added if d["to"] == g]
+            lines.append(c("32", f"+ new package {g}"))
+            lines += [f"    uses {', '.join(uses)}"] if uses else []
+            lines += [f"    used by {', '.join(users)}"] if users else []
+        added = [d for d in added if not d["new_group"] or d["reverse"]]
+    quiet = [] if verbose else [d for d in added if d["shared"]]
+    for d in added:
+        if d not in quiet:
+            lines += render_added(d, verbose, c)
+    if quiet:
+        lines.append(c("2", "+ shared helpers: " + ", ".join(f"{d['from']} → {d['to']}" for d in quiet)))
+    for d in result["removed"]:
+        gone = f"  (package gone: {', '.join(d['gone_group'])})" if d["gone_group"] else ""
+        lines.append(c("31", f"- {d['from']} → {d['to']}") + c("2", gone))
+    return lines or ["No new or removed dependencies."]
+
+
+def commits(args):
+    """(base, head) from the arguments."""
+    if args.commit:
+        if args.revs:
+            raise GitError("-c takes one commit and no other")
+        head = resolve(args.commit)
+        return resolve(f"{head}^1"), head
+    revs = args.revs
+    if len(revs) == 1 and ".." in revs[0]:
+        a, dots, b = re.fullmatch(r"(.*?)(\.{2,3})(.*)", revs[0]).groups()
+        a, b = resolve(a or "HEAD"), resolve(b or "HEAD")
+        return (text("merge-base", a, b) if dots == "..." else a), b
+    if len(revs) == 2:
+        return resolve(revs[0]), resolve(revs[1])
+    if revs:
+        raise GitError(f"compare {revs[0]} with what? Use A B, A..B, A...B or -c COMMIT")
+    for branch in BASE_BRANCHES:
+        try:
+            base = commit(branch)
+        except GitError:
+            continue
+        return text("merge-base", base, "HEAD"), resolve("HEAD")
+    raise GitError(f"found none of {', '.join(BASE_BRANCHES)}: name the commits")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("revs", nargs="*", metavar="REV")
+    p.add_argument("-c", "--commit", help="what this commit changed, against its first parent")
+    p.add_argument("-C", "--repo", help="the repository (default: the current folder's)")
+    p.add_argument("-d", "--depth", type=int, default=DEPTH, help=f"name parts per group (default {DEPTH})")
+    p.add_argument("-v", "--verbose", action="store_true", help="every use, with file and line")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args()
+    if args.depth < 1:
+        p.error("--depth must be at least 1")
+    try:
+        if args.repo:
+            os.chdir(args.repo)
+        result = compare(*commits(args), args.depth)
+    except (GitError, OSError) as e:
+        sys.exit(f"deps: {e}")
+    if args.json:
+        print(json.dumps(result))
+    else:
+        print("\n".join(render(result, args.verbose, sys.stdout.isatty() and "NO_COLOR" not in os.environ)))
+
+
+if __name__ == "__main__":
+    main()
