@@ -14,7 +14,7 @@ import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar, TextView } 
 import { agents, checking, closeOverlay, exec, focused, home, openOverlay, panes, props, readTextFile, run, settings, spaces, terminals, theme, window } from "herdr";
 import { benchTyping } from "./bench.js";
 import { cli, findCode, listComments } from "./comments.js";
-import { depsBar, loadDeps, openAtFirst } from "./deps.js";
+import { depsBar, loadDeps } from "./deps.js";
 import { Colorer } from "./highlight.js";
 import { Chunk, Composer, OWNERS, TYPING, Thread, trackTyping, badge, fileColor, mono, plainMd, plural } from "./parts.js";
 
@@ -300,7 +300,7 @@ export default class Review extends View {
     // The chunks near the view (see cull), and where a jump goes until the view is there.
     this.near = new Set(); this.pinned = null;
     // The dependencies the shown commits change (deps.js), and the diff row a click there went to.
-    this.deps = null; this.depsError = null; this.depsOpen = false; this.depsShown = new Set(); this.marked = null;
+    this.deps = null; this.depsError = null; this.depsOpen = false; this.depsShared = false; this.depsPick = null; this.marked = null;
     this.sel = null; this.busy = false; this.queued = []; this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
     this.key = `review-${Math.random().toString(36).slice(2)}`;
     this.colorer = new Colorer();
@@ -564,13 +564,13 @@ export default class Review extends View {
   /** Reads the dependencies of the commits shown, without holding up the diff. */
   loadDeps() {
     const view = this.view, files = this.files;
-    this.deps = null; this.depsError = null; this.marked = null;
+    this.deps = null; this.depsError = null; this.depsPick = null; this.marked = null;
     this.later(async () => {
       let deps = null, error = null;
       try { deps = await loadDeps(view, files, this.where); } catch (e) { error = String(e.message ?? e); }
       // Other commits were picked meanwhile.
       if (this.view !== view) return;
-      this.deps = deps; this.depsError = error; this.depsShown = openAtFirst(deps);
+      this.deps = deps; this.depsError = error;
       this.invalidate();
     });
   }
@@ -947,7 +947,7 @@ export default class Review extends View {
   /** The keyboard shortcuts, under the header (the keyboard icon or ?). */
   keysPanel(t) {
     const KEYS = [["n / p", "Next / previous comment"], ["u", "Next comment with new replies"], ["] / [", "Next / previous file"], ["gg / G", "Start / end of the diff"],
-      ["r", "Reply to the current comment"], ["e", "Edit the current comment"], ["d", "Show or hide the package dependencies"], ["o", "Open the line under the pointer in Neovim"],
+      ["r", "Reply to the current comment"], ["e", "Edit the current comment"], ["d", "Show or hide the dependency graph"], ["o", "Open the line under the pointer in Neovim"],
       ["/ or Ctrl+F", "Find in the diff"], ["Ctrl+C", "Copy the selected text"], ["Ctrl+Enter", "Save a comment or reply"], ["Esc", "Cancel, close"], ["?", "Show or hide this list"]];
     return v_flex().absolute().top(44).right(14).w(420).p(10).gap(2).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_lg().text_size(12)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -1367,6 +1367,7 @@ export default class Review extends View {
         else if (e.key === "c" && mod && this.copied) cx.write_to_clipboard(this.copied);
         else if (e.key === "escape" && this.picker) { this.picker = null; cx.notify(); }
         else if (e.key === "escape" && s.open) this.closeSearch(cx);
+        else if (e.key === "escape" && this.depsPick) { this.depsPick = null; cx.notify(); }
         else return;
         cx.stop_propagation();
       })

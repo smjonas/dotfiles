@@ -216,13 +216,16 @@ def compare(base, head, depth=DEPTH, cache=None):
     moved = renames(base, head, old, new)
     carried = {(moved.get(a, a), moved.get(b, b)) for a, b in old_uses}
 
+    def places(edge, edges, uses):
+        return [{"class": groups.short(x), "uses": groups.short(y), "path": uses[x, y][0], "line": uses[x, y][1]}
+                for x, y in sorted(edges.get(edge, []))]
+
     def describe(edge, edges, uses, others):
         a, b = edge
         parent = a.rpartition(".")[0]
         return {
             "from": a, "to": b,
-            "uses": [{"class": groups.short(x), "uses": groups.short(y), "path": uses[x, y][0], "line": uses[x, y][1]}
-                     for x, y in sorted(edges[edge])],
+            "uses": places(edge, edges, uses),
             "reverse": len(others.get((b, a), [])),
             "siblings": sorted(x for x, y in others
                                if y == b and x != a and parent and x.rpartition(".")[0] == parent),
@@ -234,9 +237,11 @@ def compare(base, head, depth=DEPTH, cache=None):
         added.append({**describe(edge, after, new_uses, after),
                       "new_group": [g for g in edge if g not in old_groups],
                       "first_between_modules": module(a) != module(b) and (module(a), module(b)) not in old_modules,
+                      "reverse_uses": places((b, a), after, new_uses),
                       "shared": b in shared and (b, a) not in after,
                       "moved": all(pair in carried for pair in after[edge])})
-    removed = [{**describe(edge, before, old_uses, after), "gone_group": [g for g in edge if g not in new_groups]}
+    removed = [{**describe(edge, before, old_uses, after), "shared": edge[1] in shared,
+                "gone_group": [g for g in edge if g not in new_groups]}
                for edge in sorted(before.keys() - after.keys())]
     for d in added:
         d["notes"] = notes(d)
