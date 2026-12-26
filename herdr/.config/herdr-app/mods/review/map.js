@@ -89,6 +89,27 @@ function ends(points, from, to) {
   return out;
 }
 
+/** The shortest way from one module to another over the links, as ids with both ends; null: none. */
+export function wayBetween(links, from, to) {
+  const came = new Map([[from, null]]), queue = [from];
+  for (const at of queue) {
+    for (const l of links) {
+      if (l.from !== at || came.has(l.to)) continue;
+      came.set(l.to, at); queue.push(l.to);
+    }
+  }
+  if (!came.has(to)) return null;
+  const way = [to];
+  while (came.get(way[0]) !== null) way.unshift(came.get(way[0]));
+  return way;
+}
+
+/** An arrow for a link that has no place in the layout: straight from box to box; null: one isn't there. */
+export function directArrow(l, { boxes }) {
+  const [from, to] = [l.from, l.to].map((id) => boxes.find((b) => b.module.id === id)).map((b) => b && { x: b.x + b.w / 2, y: b.y + b.h / 2, width: b.w, height: b.h });
+  return from && to ? { ...l, label: null, points: ends([from, to], from, to) } : null;
+}
+
 /** Points along the arrow's curve, close enough together to measure a distance to it. */
 function along({ points }) {
   const out = [points[0]];

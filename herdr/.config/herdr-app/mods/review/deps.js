@@ -4,13 +4,13 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { exec, settings } from "herdr";
-import { arrowAt, arrowPaths, COUNT, layoutMap, moduleMap, NAME } from "./map.js";
+import { arrowAt, arrowPaths, COUNT, directArrow, layoutMap, moduleMap, NAME, wayBetween } from "./map.js";
 import { badge, mono, plural } from "./parts.js";
 
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 // Uses shown per dependency.
 const MAX_USES = 50;
-const MAX_HEIGHT = 420, LIST_HEIGHT = 130, LIST_WIDTH = 400;
+const MAX_HEIGHT = 420, LIST_HEIGHT = 170, LIST_WIDTH = 400;
 // The pictures shrink to fit, down to this; then they scroll.
 const MIN_SCALE = 0.7;
 // How near an arrow the pointer has to be, in px.
@@ -53,7 +53,9 @@ export function arrange(tree) {
   return {
     map, layout: map.drawn.length ? layoutMap(map) : null,
     modules: tree.modules.filter(changed), touched: tree.modules.filter((m) => m.changed), links: map.links.filter(changed),
-    packages: loud.map((e) => ({ id: `${e.from}>${e.to}`, text: wayOf([e.from, e.to]), state: e.state, uses: e.uses })), quiet: inside.length - loud.length,
+    packages: loud.map((e) => ({ id: `${e.from}>${e.to}`, text: wayOf([e.from, e.to]), state: e.state, uses: e.uses, user: nameOf(e.from), target: nameOf(e.to),
+      users: tree.edges.filter((x) => x.to === e.to && x.state !== "new").map((x) => nameOf(x.from)), used: tree.edges.filter((x) => x.from === e.from && x.state !== "new").map((x) => nameOf(x.to)) })),
+     quiet: inside.length - loud.length,
     fresh: [...home.values()].filter((g) => changed(g) && !changed(g.module)).map((g) => ({ name: nameOf(g.id), state: g.state, classes: g.classes })),
     cycles: { ...tree.cycles, new: tree.cycles.new.map((steps) => ({ steps, text: [...steps.map((s) => s.from), steps[0].from].join(" → ") })) },
   };
@@ -100,6 +102,9 @@ export function depsBar(tab, t) {
     .when(Boolean(tab.depsOpen), (e) => e.child(panel(tab, t)));
 }
 
+/** The links that were there before to the module a new link goes to: its precedent. */
+const precedents = (map, l) => (l?.state === "new" ? map.links.filter((x) => x.to === l.to && x.state !== "new") : []);
+
 const colorOf = (l, t) => (l.state === "removed" ? t.ansi1 : l.cycle ? t.ansi3 : l.state === "new" ? t.ansi2 : t.dim);
 
 function panel(tab, t) {
@@ -129,10 +134,13 @@ function panel(tab, t) {
 function drawing(tab, side, scale, t) {
   const { layout: g, map } = tab.deps, pick = tab.depsPick, zoom = settings().zoom ?? 1, gone = side === "before" ? "new" : "removed";
   const links = map.links.filter((l) => l.state !== gone);
-  const lit = (l) => (pick?.module ? l.from === pick.module || l.to === pick.module : pick?.link ? l.id === pick.link : true);
+  const before = new Set(pick?.link ? precedents(map, map.links.find((l) => l.id === pick.link)).map((l) => l.id) : []);
+  const lit = (l) => (pick?.module ? l.from === pick.module || l.to === pick.module : pick?.link ? l.id === pick.link || before.has(l.id) : true);
   const near = pick?.module || pick?.link ? new Set([pick.module, ...links.filter(lit).flatMap((l) => [l.from, l.to])]) : null;
   const choose = (what) => (_e, cx) => { cx.stop_propagation(); tab.depsPick = what; cx.notify(); };
-  const arrows = g.arrows.filter((l) => l.state !== gone).sort((a, b) => lit(a) - lit(b) || (a.state !== "same") - (b.state !== "same"));
+  // Precedents show even if the picture leaves them out otherwise.
+  const extra = links.filter((l) => before.has(l.id) && !g.arrows.some((a) => a.id === l.id)).map((l) => directArrow(l, g)).filter(Boolean);
+  const arrows = [...g.arrows.filter((l) => l.state !== gone), ...extra].sort((a, b) => lit(a) - lit(b) || (a.state !== "same") - (b.state !== "same"));
   const px = (n) => n * scale;
   // Paths take no clicks: the picture finds the arrow under the pointer. By shares of its size, so the zoom doesn't matter.
   const at = (e) => (e.bounds?.width && e.local_position ? arrowAt(g, arrows, { x: (e.local_position.x / e.bounds.width) * g.w, y: (e.local_position.y / e.bounds.height) * g.h }, REACH / scale)?.id ?? null : null);
@@ -145,7 +153,7 @@ function drawing(tab, side, scale, t) {
     // Not on an arrow: goes on to what's behind, which ends the pick.
     .on_click((e, cx) => { if (tab.depsPressed) choose({ link: tab.depsPressed })(e, cx); })
     .children(arrows.flatMap((l) => arrowPaths(l, g, { width: hovered(l) ? 2.6 : l.state === "same" && !(near && lit(l)) ? 1.2 : 2, dashed: l.state === "removed", zoom, scale })
-      .map((path) => globalThis.window.paint_path(path, hovered(l) && l.state === "same" && !l.cycle ? t.accent : !lit(l) && !hovered(l) ? t.border : near && l.state === "same" && !l.cycle ? t.muted : colorOf(l, t)).absolute().top(0).left(0).size_full())))
+      .map((path) => globalThis.window.paint_path(path, (hovered(l) || before.has(l.id)) && l.state === "same" && !l.cycle ? t.accent : !lit(l) && !hovered(l) ? t.border : near && l.state === "same" && !l.cycle ? t.muted : colorOf(l, t)).absolute().top(0).left(0).size_full())))
     .children(g.boxes.filter((b) => b.module.state !== gone).map(({ module: m, x, y, w, h }) => {
       const on = !near || near.has(m.id), count = side === "after" && m.changed > 0;
       return h_flex().id(`module-${side}-${m.id}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).gap(px(6)).items_center().justify_center().rounded(px(6)).cursor_pointer()
@@ -196,6 +204,30 @@ function facts(tab, t) {
   return out;
 }
 
+/** Rows on whether a new dependency has precedent: who used the same before, and what its user used. */
+function precedent(tab, l, t) {
+  const { map } = tab.deps, nameOf = (id) => map.modules.get(id).name, target = map.modules.get(l.to), user = map.modules.get(l.from);
+  const before = map.links.filter((x) => x.state !== "new"), into = precedents(map, l), too = map.links.filter((x) => x.to === l.to && x.state === "new" && x.id !== l.id);
+  const mine = before.filter((x) => x.from === l.from), way = wayBetween(before, l.from, l.to);
+  const chips = (title, found, other) => h_flex().px(8).py(2).gap(6).flex_wrap().flex_none().items_center().child(small(title, t))
+    .children([...found].sort((a, b) => b.count - a.count).map((x) => div().id(`near-${other}-${x.id}`).px(6).rounded(5).flex_none().bg(t.raised).font_family(mono()).text_size(12)
+      .text_color(x.state === "new" ? t.ansi2 : other === "from" ? t.accent : t.foreground).tooltip(plural(x.count, "use"))
+      .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { tab.depsPick = { link: x.id }; cx.notify(); }).child(nameOf(x[other]))));
+  return [
+    into.length ? chips(`${target.name} was already used by ${plural(into.length, "module")}:`, into, "from")
+      : note(target.state === "new" ? `No precedent: ${target.name} is a new module` : `No precedent: nothing used ${target.name} before`, t),
+    ...(too.length ? [chips("Also new:", too, "from")] : []),
+    ...(way ? [note(`${user.name} already used it indirectly: ${way.map(nameOf).join(" → ")}`, t)] : target.state !== "new" && user.state !== "new" ? [note(`${user.name} didn't use it indirectly either`, t)] : []),
+    user.state === "new" ? note(`${user.name} is a new module`, t) : mine.length ? chips(`${user.name} already used:`, mine, "to") : note(`${user.name} used no other module before`, t),
+  ];
+}
+
+/** The same for a dependency between packages, by name. */
+function packagePrecedent(e, t) {
+  const line = (title, names) => note(names.length ? `${title} ${plural(names.length, "package")}: ${names.join(", ")}` : `${title} no package`, t);
+  return [line(`${e.target} was already used by`, e.users), line(`${e.user} already used`, e.used)];
+}
+
 function details(tab, t) {
   const { map, packages } = tab.deps, pick = tab.depsPick, nameOf = (id) => map.modules.get(id).name;
   const back = row("deps-back", t, (cx) => { tab.depsPick = null; cx.notify(); }, small("← Back (Esc)", t));
@@ -231,7 +263,9 @@ function details(tab, t) {
       note(uses.length ? "All, by package" : "Nothing changed here. By package:", t),
       ...inside.filter((x) => x.state !== "removed").map((x) => row(`part-${x.from}>${x.to}`, t, null, code(x.text, t.foreground), small(plural(x.count, "use"), t)))];
   }
-  return [back, row("deps-title", t, null, code(sign(e) + e.text, colorOf(e, t))),
+  return [back, row("deps-title", t, null, code(sign(e) + e.text, colorOf(e, t)), small(plural(e.uses.length, "use"), t)),
+    ...(e.state !== "new" ? [] : l ? precedent(tab, l, t) : packagePrecedent(e, t)),
+    ...(e.state === "new" ? [note("Classes behind it", t)] : []),
     ...e.uses.slice(0, MAX_USES).map((u, i) => row(`use-${i}`, t, (cx) => tab.goToUse(u, e.state === "removed" ? "old" : "new", cx),
       code(`${last(u.class)} uses ${last(u.uses)}`, t.foreground), small(`line ${u.line}`, t))),
     ...(e.uses.length > MAX_USES ? [note(`… ${e.uses.length - MAX_USES} more`, t)] : [])];
