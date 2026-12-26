@@ -238,6 +238,8 @@ def compare(base, head, depth=DEPTH, cache=None):
                       "moved": all(pair in carried for pair in after[edge])})
     removed = [{**describe(edge, before, old_uses, after), "gone_group": [g for g in edge if g not in new_groups]}
                for edge in sorted(before.keys() - after.keys())]
+    for d in added:
+        d["notes"] = notes(d)
     return {"base": base, "head": head, "prefix": ".".join(groups.prefix), "added": added, "removed": removed,
             "groups": len(new_groups), "dependencies": len(after)}
 

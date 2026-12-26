@@ -14,6 +14,7 @@ import { v_flex, h_flex, Input, InputState, ScrollHandle, Scrollbar, TextView } 
 import { agents, checking, closeOverlay, exec, focused, home, openOverlay, panes, props, readTextFile, run, settings, spaces, terminals, theme, window } from "herdr";
 import { benchTyping } from "./bench.js";
 import { cli, findCode, listComments } from "./comments.js";
+import { depsBar, loadDeps, openAtFirst } from "./deps.js";
 import { Colorer } from "./highlight.js";
 import { Chunk, Composer, OWNERS, TYPING, Thread, trackTyping, badge, fileColor, mono, plainMd, plural } from "./parts.js";
 
@@ -298,6 +299,8 @@ export default class Review extends View {
     this.parts = []; this.partByKey = new Map(); this.entities = new Map(); this.heights = new Map(); this.seq = 0; this.diffSeq = 0;
     // The chunks near the view (see cull), and where a jump goes until the view is there.
     this.near = new Set(); this.pinned = null;
+    // The dependencies the shown commits change (deps.js), and the diff row a click there went to.
+    this.deps = null; this.depsError = null; this.depsOpen = false; this.depsShown = new Set(); this.marked = null;
     this.sel = null; this.busy = false; this.queued = []; this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
     this.key = `review-${Math.random().toString(36).slice(2)}`;
     this.colorer = new Colorer();
@@ -540,6 +543,33 @@ export default class Review extends View {
     this.invalidate({ all: true });
     this.pin(0);
     this.scroll.scroll_to_item(0);
+    this.loadDeps();
+  }
+
+  /** Reads the dependencies of the commits shown, without holding up the diff. */
+  loadDeps() {
+    const view = this.view, files = this.files;
+    this.deps = null; this.depsError = null; this.marked = null;
+    this.later(async () => {
+      let deps = null, error = null;
+      try { deps = await loadDeps(view, files, this.where); } catch (e) { error = String(e.message ?? e); }
+      // Other commits were picked meanwhile.
+      if (this.view !== view) return;
+      this.deps = deps; this.depsError = error; this.depsShown = openAtFirst(deps);
+      this.invalidate();
+    });
+  }
+
+  /** Goes to the line of a use ({ path, line }) of another package and marks it; one this diff
+   *  doesn't show (code that was there before) opens in Neovim. */
+  goToUse(use, side, cx) {
+    const row = this.anchorRow(use.path, side, use.line);
+    if (row < 0) return this.openInEditor(use.path, use.line, side === "old" ? this.view.a : this.view.b);
+    const before = this.base.indexOf(this.marked);
+    this.marked = this.base[row];
+    this.unfolded.add(use.path);
+    this.invalidate({ rows: [before, row] });
+    this.jumpToRow(row, cx);
   }
 
   async loadComments() {
@@ -902,7 +932,7 @@ export default class Review extends View {
   /** The keyboard shortcuts, under the header (the keyboard icon or ?). */
   keysPanel(t) {
     const KEYS = [["n / p", "Next / previous comment"], ["u", "Next comment with new replies"], ["] / [", "Next / previous file"], ["gg / G", "Start / end of the diff"],
-      ["r", "Reply to the current comment"], ["e", "Edit the current comment"], ["o", "Open the line under the pointer in Neovim"],
+      ["r", "Reply to the current comment"], ["e", "Edit the current comment"], ["d", "Show or hide the package dependencies"], ["o", "Open the line under the pointer in Neovim"],
       ["/ or Ctrl+F", "Find in the diff"], ["Ctrl+C", "Copy the selected text"], ["Ctrl+Enter", "Save a comment or reply"], ["Esc", "Cancel, close"], ["?", "Show or hide this list"]];
     return v_flex().absolute().top(44).right(14).w(420).p(10).gap(2).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_lg().text_size(12)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -1197,7 +1227,7 @@ export default class Review extends View {
     const special = (r) => r.kind === "file" || r.kind === "@" || r.kind === "more";
     const selected = (r) => {
       const side = r.kind === "-" ? "old" : "new", line = side === "old" ? r.old : r.new;
-      return Boolean(s && r.kind && r.file?.path === s.path && s.side === side && line >= s.first && line <= s.last);
+      return r === this.marked || Boolean(s && r.kind && r.file?.path === s.path && s.side === side && line >= s.first && line <= s.last);
     };
     for (let k = start, j; k < end; k = j) {
       const r = this.base[k], top = (k - start) * m.row;
@@ -1314,6 +1344,7 @@ export default class Review extends View {
         else if (key === "g" && Date.now() - (this.lastG ?? 0) < 500) { this.lastG = 0; this.jumpToEdge(false, cx); }
         else if (key === "g") this.lastG = Date.now();
         else if ((key === "r" || key === "e") && this.threads.has(this.currentThread)) { this.request = { id: this.currentThread, action: key }; this.invalidate({ ids: [this.currentThread] }); this.now(cx); }
+        else if (key === "d" && this.deps) { this.depsOpen = !this.depsOpen; cx.notify(); }
         else if (key === "o") this.openInEditor();
         else if (key === "?" || (key === "/" && e.modifiers.shift)) { this.keysOpen = !this.keysOpen; cx.notify(); }
         else if (e.key === "escape" && this.keysOpen) { this.keysOpen = false; cx.notify(); }
@@ -1375,7 +1406,9 @@ export default class Review extends View {
             .child(heading("Commits")).child(commits)
             .child(heading(picked === 1 ? "Files in this commit" : "Files")).child(files))
           .child(Scrollbar.vertical("review-side").absolute().inset_0()))
-        .child(div().id("review-diff-area").flex_1().min_w(0).h_full().relative().text_size(size)
+        .child(v_flex().flex_1().min_w(0).h_full()
+          .when(Boolean(this.deps || this.depsError), (e) => e.child(depsBar(this, t)))
+          .child(div().id("review-diff-area").flex_1().min_h(0).w_full().relative().text_size(size)
           .on_size_change((sz, cx) => {
             const w = sz.width / (settings().zoom ?? 1);
             if (Math.abs(w - this.diffWidth) > 1) { this.diffWidth = w; cx.notify(); }
@@ -1384,7 +1417,7 @@ export default class Review extends View {
           .child(Scrollbar.new("review-diff").absolute().inset_0())
           .when(Boolean(this.stuck?.sticky), (e) => e.child(div().absolute().top(0).left(0).right(0).child(this.fileHeader(this.stuck.file, t, m, true))))
           .when(!this.files.length && !this.loading, (e) => e.child(div().absolute().top(10).px(14).text_color(t.dim).child("No changes.")))
-          .when(this.limited, (e) => e.child(div().absolute().bottom(6).right(16).text_size(11).text_color(t.dim).child(`Showing the first ${MAX_ROWS} lines`)))))
+          .when(this.limited, (e) => e.child(div().absolute().bottom(6).right(16).text_size(11).text_color(t.dim).child(`Showing the first ${MAX_ROWS} lines`))))))
       // Last, so they draw over the diff.
       .when(this.picker !== null && this.picker !== undefined, (e) => e.child(this.sendPicker(t)))
       .when(Boolean(this.keysOpen), (e) => e.child(this.keysPanel(t)));
