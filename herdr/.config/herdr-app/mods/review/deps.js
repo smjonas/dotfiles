@@ -4,7 +4,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { exec, settings } from "herdr";
-import { arrowPaths, COUNT, layoutMap, moduleMap, NAME } from "./map.js";
+import { arrowAt, arrowPaths, COUNT, layoutMap, moduleMap, NAME } from "./map.js";
 import { badge, mono, plural } from "./parts.js";
 
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -13,6 +13,8 @@ const MAX_USES = 50;
 const MAX_HEIGHT = 420, LIST_HEIGHT = 130, LIST_WIDTH = 400;
 // The pictures shrink to fit, down to this; then they scroll.
 const MIN_SCALE = 0.7;
+// How near an arrow the pointer has to be, in px.
+const REACH = 7;
 
 /** Whether the diff touches what `deps` reads. */
 const relevant = (files) => files.some((f) => f.path.endsWith(".java") && `/${f.path}`.includes("/src/main/java/"));
@@ -47,6 +49,7 @@ export function arrange(tree) {
   const own = (e) => [e.from, e.to].some((id) => changed(home.get(id)));
   const inside = tree.edges.filter((e) => changed(e) && !own(e) && !changed(link.get(`${home.get(e.from).module.id}>${home.get(e.to).module.id}`) ?? { state: "same" }));
   const loud = inside.filter((e) => !e.shared || e.both);
+  for (const l of map.links) l.edges = l.edges.map((e) => ({ ...e, text: wayOf([e.from, e.to]) }));
   return {
     map, layout: map.drawn.length ? layoutMap(map) : null,
     modules: tree.modules.filter(changed), touched: tree.modules.filter((m) => m.changed), links: map.links.filter(changed),
@@ -77,7 +80,8 @@ function summary({ map, modules, touched, links, packages, fresh, cycles }) {
 }
 
 /** The line and, when open, the panel. `tab` is the review tab: its deps, depsOpen, diffWidth, depsPick
- *  ({ module: id }, { link: id } or { dependency: id }, whose details show) and goToUse. */
+ *  ({ module: id }, { link: id } or { dependency: id }, whose details show), depsHover (the id of the
+ *  link whose arrow the pointer is on) and goToUse. */
 export function depsBar(tab, t) {
   if (tab.depsError) {
     return div().px(14).py(4).flex_none().text_size(11).text_color(t.muted).border_b(1).border_color(t.border)
@@ -130,9 +134,18 @@ function drawing(tab, side, scale, t) {
   const choose = (what) => (_e, cx) => { cx.stop_propagation(); tab.depsPick = what; cx.notify(); };
   const arrows = g.arrows.filter((l) => l.state !== gone).sort((a, b) => lit(a) - lit(b) || (a.state !== "same") - (b.state !== "same"));
   const px = (n) => n * scale;
-  return div().relative().flex_none().w(px(g.w)).h(px(g.h))
-    .children(arrows.flatMap((l) => arrowPaths(l, g, { width: l.state === "same" && !(near && lit(l)) ? 1.2 : 2, dashed: l.state === "removed", zoom, scale })
-      .map((path) => globalThis.window.paint_path(path, !lit(l) ? t.border : near && l.state === "same" && !l.cycle ? t.muted : colorOf(l, t)).absolute().top(0).left(0).size_full())))
+  // Paths take no clicks: the picture finds the arrow under the pointer. By shares of its size, so the zoom doesn't matter.
+  const at = (e) => (e.bounds?.width && e.local_position ? arrowAt(g, arrows, { x: (e.local_position.x / e.bounds.width) * g.w, y: (e.local_position.y / e.bounds.height) * g.h }, REACH / scale)?.id ?? null : null);
+  const hover = (id, cx) => { if (tab.depsHover !== id) { tab.depsHover = id; cx.notify(); } };
+  const hovered = (l) => l.id === tab.depsHover;
+  return div().id(`picture-${side}`).relative().flex_none().w(px(g.w)).h(px(g.h))
+    .when(Boolean(tab.depsHover), (e) => e.cursor_pointer())
+    .on_mouse_move((e, cx) => hover(at(e), cx)).on_hover((on, cx) => { if (!on) hover(null, cx); })
+    .on_mouse_down("left", (e) => { tab.depsPressed = at(e); })
+    // Not on an arrow: goes on to what's behind, which ends the pick.
+    .on_click((e, cx) => { if (tab.depsPressed) choose({ link: tab.depsPressed })(e, cx); })
+    .children(arrows.flatMap((l) => arrowPaths(l, g, { width: hovered(l) ? 2.6 : l.state === "same" && !(near && lit(l)) ? 1.2 : 2, dashed: l.state === "removed", zoom, scale })
+      .map((path) => globalThis.window.paint_path(path, hovered(l) && l.state === "same" && !l.cycle ? t.accent : !lit(l) && !hovered(l) ? t.border : near && l.state === "same" && !l.cycle ? t.muted : colorOf(l, t)).absolute().top(0).left(0).size_full())))
     .children(g.boxes.filter((b) => b.module.state !== gone).map(({ module: m, x, y, w, h }) => {
       const on = !near || near.has(m.id), count = side === "after" && m.changed > 0;
       return h_flex().id(`module-${side}-${m.id}`).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).gap(px(6)).items_center().justify_center().rounded(px(6)).cursor_pointer()
@@ -184,7 +197,7 @@ function facts(tab, t) {
 }
 
 function details(tab, t) {
-  const { map, links, packages } = tab.deps, pick = tab.depsPick, nameOf = (id) => map.modules.get(id).name;
+  const { map, packages } = tab.deps, pick = tab.depsPick, nameOf = (id) => map.modules.get(id).name;
   const back = row("deps-back", t, (cx) => { tab.depsPick = null; cx.notify(); }, small("← Back (Esc)", t));
   if (pick.module) {
     const m = map.modules.get(pick.module);
@@ -193,14 +206,26 @@ function details(tab, t) {
       return [note(`${title} ${plural(found.filter((l) => l.state !== "removed").length, "module")}`, t), h_flex().px(8).pb(4).gap(6).flex_wrap().flex_none()
         .children(found.map((l) => div().id(`near-${l.id}`).px(6).rounded(5).flex_none().bg(t.raised).font_family(mono()).text_size(12)
           .text_color(changed(l) || l.cycle ? colorOf(l, t) : t.foreground).tooltip(plural(l.count, "use"))
-          .when(changed(l), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { tab.depsPick = { link: l.id }; cx.notify(); }))
+          .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { tab.depsPick = { link: l.id }; cx.notify(); })
           .child(`${changed(l) ? sign(l) : ""}${nameOf(other(l))} ${l.count}`)))];
     };
     return [back, row("deps-title", t, null, code(m.name, t.foreground), small(m.changed ? `${m.changed} of ${plural(Math.max(m.classes, m.changed), "class", "classes")} changed` : plural(m.classes, "class", "classes"), t)),
       ...side("Uses", (l) => l.from === m.id, (l) => l.to), ...side("Used by", (l) => l.to === m.id, (l) => l.from)];
   }
-  const l = pick.link && links.find((x) => x.id === pick.link), e = l ? { ...l, text: `${nameOf(l.from)} → ${nameOf(l.to)}` } : packages.find((x) => x.id === pick.dependency);
+  const l = pick.link && map.links.find((x) => x.id === pick.link), e = l ? { ...l, text: `${nameOf(l.from)} → ${nameOf(l.to)}` } : packages.find((x) => x.id === pick.dependency);
   if (!e) return [back];
+  // A link that was there before: what changed in it first, then all of it by package.
+  if (l?.state === "same") {
+    const inside = [...l.edges].sort((a, b) => changed(b) - changed(a) || b.uses.length - a.uses.length || b.count - a.count);
+    const uses = inside.flatMap((x) => x.uses.map((u) => ({ ...u, state: x.state === "removed" ? "removed" : "new" })));
+    return [back, row("deps-title", t, null, code(e.text, t.foreground), small(plural(l.count, "use"), t)),
+      ...(uses.length ? [note("Changed", t)] : []),
+      ...uses.slice(0, MAX_USES).map((u, i) => row(`use-${i}`, t, (cx) => tab.goToUse(u, u.state === "removed" ? "old" : "new", cx),
+        code(`${sign(u)}${last(u.class)} uses ${last(u.uses)}`, colorOf(u, t)), small(`line ${u.line}`, t))),
+      ...(uses.length > MAX_USES ? [note(`… ${uses.length - MAX_USES} more`, t)] : []),
+      note(uses.length ? "All, by package" : "Nothing changed here. By package:", t),
+      ...inside.filter((x) => x.state !== "removed").map((x) => row(`part-${x.from}>${x.to}`, t, null, code(x.text, t.foreground), small(plural(x.count, "use"), t)))];
+  }
   return [back, row("deps-title", t, null, code(sign(e) + e.text, colorOf(e, t))),
     ...e.uses.slice(0, MAX_USES).map((u, i) => row(`use-${i}`, t, (cx) => tab.goToUse(u, e.state === "removed" ? "old" : "new", cx),
       code(`${last(u.class)} uses ${last(u.uses)}`, t.foreground), small(`line ${u.line}`, t))),

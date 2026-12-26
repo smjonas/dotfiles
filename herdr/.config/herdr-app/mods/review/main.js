@@ -300,7 +300,7 @@ export default class Review extends View {
     // The chunks near the view (see cull), and where a jump goes until the view is there.
     this.near = new Set(); this.pinned = null;
     // The dependencies the shown commits change (deps.js), and the diff row a click there went to.
-    this.deps = null; this.depsError = null; this.depsOpen = false; this.depsPick = null; this.marked = null;
+    this.deps = null; this.depsError = null; this.depsOpen = false; this.depsPick = null; this.depsHover = null; this.marked = null;
     this.sel = null; this.busy = false; this.queued = []; this.search = { open: false, query: "", matches: [], at: -1, byRow: new Map(), length: 0 };
     this.key = `review-${Math.random().toString(36).slice(2)}`;
     this.colorer = new Colorer();
@@ -564,7 +564,7 @@ export default class Review extends View {
   /** Reads the dependencies of the commits shown, without holding up the diff. */
   loadDeps() {
     const view = this.view, files = this.files;
-    this.deps = null; this.depsError = null; this.depsPick = null; this.marked = null;
+    this.deps = null; this.depsError = null; this.depsPick = null; this.depsHover = null; this.marked = null;
     this.later(async () => {
       let deps = null, error = null;
       try { deps = await loadDeps(view, files, this.where); } catch (e) { error = String(e.message ?? e); }

@@ -24,8 +24,8 @@ function connected(links, from, to) {
 }
 
 /** The tree of `deps --json` → { modules: Map by id, links, drawn, helpers, alone }. A link is what
- *  one module uses of another: { id, from, to, state: "same" | "new" | "removed", count, uses, helper
- *  (goes to a module most others use), cycle }. `drawn`: the links in the picture; `helpers` and
+ *  one module uses of another: { id, from, to, state: "same" | "new" | "removed", count, uses, edges
+ *  (the dependencies between their packages), helper (goes to a module most others use), cycle }. `drawn`: the links in the picture; `helpers` and
  *  `alone`: the modules that aren't in it. */
 export function moduleMap(tree) {
   const modules = new Map(tree.modules.map((m) => [m.id, m])), home = new Map(tree.modules.flatMap((m) => m.groups.map((g) => [g.id, m.id])));
@@ -39,7 +39,7 @@ export function moduleMap(tree) {
   const links = [...found.values()].map(({ edges, ...l }) => {
     const state = ["new", "removed"].find((s) => edges.every((e) => e.state === s)) ?? "same";
     const now = state === "removed" ? edges : edges.filter((e) => e.state !== "removed");
-    return { ...l, state, count: now.reduce((n, e) => n + e.count, 0), uses: state === "same" ? [] : edges.flatMap((e) => e.uses), helper: modules.get(l.to).helper };
+    return { ...l, edges, state, count: now.reduce((n, e) => n + e.count, 0), uses: state === "same" ? [] : edges.flatMap((e) => e.uses), helper: modules.get(l.to).helper };
   });
   const after = links.filter((l) => l.state !== "removed"), before = links.filter((l) => l.state !== "new");
   for (const l of links) {
@@ -87,6 +87,36 @@ function ends(points, from, to) {
   side(out[0], from, down);
   side(out[out.length - 1], to, -down);
   return out;
+}
+
+/** Points along the arrow's curve, close enough together to measure a distance to it. */
+function along({ points }) {
+  const out = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    // The curve of arrowPaths: its control points are halfway down, below a and above b.
+    for (let n = 1; n <= 12; n++) {
+      const s = n / 12, bend = s * s * (3 - 2 * s);
+      out.push({ x: a.x + (b.x - a.x) * bend, y: (1 - s) ** 3 * a.y + 1.5 * s * (1 - s) * (a.y + b.y) + s ** 3 * b.y });
+    }
+  }
+  return out;
+}
+
+/** The arrow at a point of the picture, the nearest within `reach`; null: none, or a box is there. */
+export function arrowAt({ boxes }, arrows, { x, y }, reach) {
+  if (boxes.some((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h)) return null;
+  let best = null, least = reach;
+  for (const l of arrows) {
+    l.track ??= along(l);
+    for (let i = 1; i < l.track.length; i++) {
+      const a = l.track[i - 1], b = l.track[i], dx = b.x - a.x, dy = b.y - a.y;
+      const s = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+      const far = Math.hypot(x - a.x - s * dx, y - a.y - s * dy);
+      if (far < least) { least = far; best = l; }
+    }
+  }
+  return best;
 }
 
 /** An arrow as two paths, its line and its head. In percent of the picture's size: paths are drawn
