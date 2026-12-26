@@ -418,7 +418,7 @@ export default class Review extends View {
       if (!since) continue;
       // On dev itself, or a branch with no commits of its own: dev's latest commits instead.
       const base = b.replace("origin/", "");
-      if (since !== this.head && this.current !== base) scope = { base, since };
+      if (since !== this.head && this.current !== base) scope = { base, since, ref: b };
       break;
     }
     const log = await git(["log", ...format, ...(scope ? [`--max-count=${MAX_BRANCH}`, `${scope.since}..${this.head}`] : [`--max-count=${MAX_COMMITS}`, this.head])], this.where);
@@ -520,9 +520,24 @@ export default class Review extends View {
     });
   }
 
+  /** The commits the diff of the chosen range compares. From the branch's start, that's where its
+   *  newest one last had dev merged in (else where it left dev), as in GitLab: from the first
+   *  commit's parent, what dev merges brought in would count as the branch's own. A range that
+   *  starts later still shows that, and `devMerged` says so. */
+  async sides([lo, hi]) {
+    const b = this.commits[lo].sha, parent = this.commits[hi].parent;
+    this.devMerged = false;
+    if (!this.scope) return [parent, b];
+    const since = async (sha) => (await git(["merge-base", sha, this.scope.ref], this.where).catch(() => "")).trim();
+    const base = await since(b);
+    if (base && hi === this.commits.length - 1) return [base, b];
+    this.devMerged = Boolean(base) && base !== await since(parent);
+    return [parent, b];
+  }
+
   async loadDiff() {
     const range = this.pickedRange();
-    const [a, b] = range ? [this.commits[range[1]].parent, this.commits[range[0]].sha] : [this.head, this.head];
+    const [a, b] = range ? await this.sides(range) : [this.head, this.head];
     const text = await git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", a, b], this.where);
     const { rows, files } = diffRows(text);
     this.view = { a, b };
@@ -1399,6 +1414,8 @@ export default class Review extends View {
         .child(div().text_size(11).text_color(t.muted).child("Enter next · Shift+Enter previous · Esc closes"))))
       .when(moved, (e) => e.child(div().px(14).py(4).text_size(11).text_color(t.blocked).bg(t.surface)
         .child(`The checkout is now on ${this.current || "a detached HEAD"}: this shows its commits, not ${this.branch}'s.`)))
+      .when(Boolean(this.devMerged && this.scope), (e) => e.child(div().px(14).py(4).text_size(11).text_color(t.muted).bg(t.surface)
+        .child(`${picked === 1 ? "This commit merges" : "These commits include a merge of"} ${this.scope?.base}: its changes show here too. "All changes since ${this.scope?.base}" leaves them out.`)))
       .when(Boolean(notice), (e) => e.child(div().px(14).py(4).text_size(11).text_color(info ? t.muted : t.ansi1).child(notice)))
       .child(h_flex().flex_1().min_h(0)
         .child(div().w(320).flex_none().h_full().relative().on_mouse_move(() => { this.hover = null; }).border_r(1).border_color(t.border).bg(t.surface)
