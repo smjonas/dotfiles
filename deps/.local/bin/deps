@@ -390,8 +390,15 @@ def tree(base, head, depth=DEPTH, cache=None):
         edges.append({"from": key(a), "to": key(b), "state": s, "count": len(before[a, b] if s == "removed" else after[a, b]),
                       "both": s != "removed" and bool(after.get((b, a))), "shared": b in shared or b[0] in helper,
                       "uses": places(pairs, old_uses if s == "removed" else new_uses)})
-    found = cycles(set(before), set(after))
-    found["new"] = [[key(n) for n in c] for c in found["new"]]
+    # Between exact packages, as ArchUnit's slices of "(**)": groups can use each other in a circle
+    # though none of their packages do
+    was, now = defaultdict(list), defaultdict(list)
+    for uses, classes, links in ((old_uses, old_classes, was), (new_uses, new_classes, now)):
+        for a, b in uses:
+            links[classes[a], classes[b]].append((a, b))
+    found = cycles(set(was), set(now))
+    found["new"] = [[{"from": groups.short(a), "to": groups.short(b), "state": state((a, b) in was, True), "uses": places(now[a, b], new_uses)}
+                     for a, b in zip(c, c[1:] + c[:1])] for c in found["new"]]
     return {"modules": out, "edges": edges, "cycles": found}
 
 

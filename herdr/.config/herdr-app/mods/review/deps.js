@@ -55,7 +55,7 @@ export function arrange(tree) {
     modules: tree.modules.filter(changed), touched: tree.modules.filter((m) => m.changed), links: map.links.filter(changed),
     packages: loud.map((e) => ({ id: `${e.from}>${e.to}`, text: wayOf([e.from, e.to]), state: e.state, uses: e.uses })), quiet: inside.length - loud.length,
     fresh: [...home.values()].filter((g) => changed(g) && !changed(g.module)).map((g) => ({ name: nameOf(g.id), state: g.state, classes: g.classes })),
-    cycles: { ...tree.cycles, new: tree.cycles.new.map((c) => wayOf([...c, c[0]])) },
+    cycles: { ...tree.cycles, new: tree.cycles.new.map((steps) => ({ steps, text: [...steps.map((s) => s.from), steps[0].from].join(" → ") })) },
   };
 }
 
@@ -80,7 +80,7 @@ function summary({ map, modules, touched, links, packages, fresh, cycles }) {
 }
 
 /** The line and, when open, the panel. `tab` is the review tab: its deps, depsOpen, diffWidth, depsPick
- *  ({ module: id }, { link: id } or { dependency: id }, whose details show), depsHover (the id of the
+ *  ({ module: id }, { link: id }, { dependency: id } or { cycle: index }, whose details show), depsHover (the id of the
  *  link whose arrow the pointer is on) and goToUse. */
 export function depsBar(tab, t) {
   if (tab.depsError) {
@@ -179,7 +179,7 @@ const sign = (x) => (x.state === "removed" ? "− " : "+ ");
 function facts(tab, t) {
   const { map, links, packages, quiet, fresh, cycles } = tab.deps, nameOf = (id) => map.modules.get(id).name, out = [];
   const pick = (what) => (cx) => { tab.depsPick = what; cx.notify(); };
-  cycles.new.forEach((c, i) => out.push(row(`cycle-${i}`, t, null, code(`↻ ${c}`, t.ansi3), small("new cycle", t))));
+  cycles.new.forEach((c, i) => out.push(row(`cycle-${i}`, t, pick({ cycle: i }), code(`↻ ${c.text}`, t.ansi3), small("new cycle", t))));
   for (const e of packages) out.push(row(`package-${e.id}`, t, pick({ dependency: e.id }), code(sign(e) + e.text, colorOf(e, t)), small(plural(e.uses.length, "use"), t)));
   for (const g of fresh) out.push(row(`fresh-${g.name}`, t, null, code(`${sign(g)}${g.name}`, colorOf(g, t)), small(g.state === "new" ? `new package, ${plural(g.classes, "class", "classes")}` : "package gone", t)));
   // The picture leaves these out. A new module's are as expected as its other links.
@@ -189,7 +189,7 @@ function facts(tab, t) {
   const listed = out.length > 0;
   if (!listed && !quiet) out.push(note(links.length ? "No other new or removed dependencies." : "No new or removed dependencies.", t));
   if (quiet) out.push(note(`${plural(quiet, listed ? "more changed dependency" : "changed dependency", listed ? "more changed dependencies" : "changed dependencies")} on shared helper packages`, t));
-  if (cycles.before || cycles.after) out.push(note(`Packages in a cycle: ${cycles.before === cycles.after ? `${cycles.after}, as before` : `${cycles.before} → ${cycles.after}`}`, t));
+  out.push(note(!cycles.before && !cycles.after ? "No cycles between packages" : `Packages in a cycle: ${cycles.before === cycles.after ? `${cycles.after}, as before` : `${cycles.before} → ${cycles.after}`}`, t));
   const left = [map.helpers.length && `${map.helpers.map((m) => m.name).join(", ")} (used by most modules)`, map.alone.length && `${map.alone.map((m) => m.name).join(", ")} (uses only those)`,
     tab.deps.layout && "links that a longer way already shows"].filter(Boolean);
   if (left.length) out.push(note(`Not drawn: ${left.join(" · ")}. Click a module for all its links.`, t));
@@ -211,6 +211,11 @@ function details(tab, t) {
     };
     return [back, row("deps-title", t, null, code(m.name, t.foreground), small(m.changed ? `${m.changed} of ${plural(Math.max(m.classes, m.changed), "class", "classes")} changed` : plural(m.classes, "class", "classes"), t)),
       ...side("Uses", (l) => l.from === m.id, (l) => l.to), ...side("Used by", (l) => l.to === m.id, (l) => l.from)];
+  }
+  if (pick.cycle !== undefined) {
+    return [back, ...(tab.deps.cycles.new[pick.cycle]?.steps ?? []).flatMap((s, n) => [
+      row(`step-${n}`, t, null, code(`${s.from} → ${s.to}`, s.state === "new" ? t.ansi2 : t.foreground), small(s.state === "new" ? "new" : "was there before", t)),
+      ...s.uses.slice(0, MAX_USES).map((u, i) => row(`use-${n}-${i}`, t, (cx) => tab.goToUse(u, "new", cx), code(`  ${last(u.class)} uses ${last(u.uses)}`, t.muted), small(`line ${u.line}`, t)))])];
   }
   const l = pick.link && map.links.find((x) => x.id === pick.link), e = l ? { ...l, text: `${nameOf(l.from)} → ${nameOf(l.to)}` } : packages.find((x) => x.id === pick.dependency);
   if (!e) return [back];
