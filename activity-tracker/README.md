@@ -9,7 +9,7 @@ activity status               is it recording, and what came in last
 activity sql "SELECT * FROM v_sites ORDER BY day DESC, active_min DESC LIMIT 20"
 activity pause / resume
 activity forget "2026-12-28 14:00" "2026-12-28 15:00"
-activity rebuild              after changing config.json: recomputes every day
+activity board                a day as JSON to draw; `activity board 28`: the last 28 days
 ```
 
 Install: `stow -S activity-tracker`, then `systemctl --user enable --now activity-tracker`. Needs
@@ -30,11 +30,11 @@ Install: `stow -S activity-tracker`, then `systemctl --user enable --now activit
 
 `recorder.py` samples `sources.py` once a second and writes intervals to `events`. Every two minutes
 `activity refresh` imports Claude's transcripts, looks up URLs, and derives `segments` and `waits` for
-today and yesterday. `events` never depends on settings, so the rest can be recomputed.
+today, yesterday and every day last derived with other settings. `events` never depends on settings, so the rest can be recomputed.
 
 | To change | Edit |
 |---|---|
-| categories, idle limits, redaction, Claude folders | `~/.config/activity-tracker/config.json`, then `activity rebuild` |
+| categories, idle limits, redaction, Claude folders | `~/.config/activity-tracker/config.json`; all days follow within two minutes |
 | a metric | a view in `views.sql` |
 | what is recorded | a class in `sources.py` |
 | how presence or waiting is decided | `timeline.py` |
@@ -43,7 +43,11 @@ Tests: `python3 -m pytest .local/lib/activity-tracker/tests`
 
 ## Data, for a dashboard
 
-Read `activity day --json`, or open the database read-only. Times are milliseconds since the epoch.
+The herdr mod `activity` (`~/dotfiles/herdr/.config/herdr-app/mods/activity`, ctrl-shift-a) draws
+`activity board`. `colored` in the config says which categories get a color of their own, in the
+order of the mod's palette; the rest are gray.
+
+For another one: read `activity day --json`, or open the database read-only. Times are milliseconds since the epoch.
 
 - **`segments`**: the timeline, no overlaps. `presence`, `app`, `title`, `url`, `host`, `category`, herdr
   `space`/`tab`/`terminal`, `agent_state`, Claude `session`/`origin`/`repo`, and input counts.

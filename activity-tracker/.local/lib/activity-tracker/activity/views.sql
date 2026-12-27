@@ -1,4 +1,4 @@
--- Metrics as views over `segments` and `waits`. Add your own here: they are recreated on every start.
+-- Metrics as views over `segments` and `waits`. Add your own here: changes apply the next time `activity` runs.
 DROP VIEW IF EXISTS v_days;
 CREATE VIEW v_days AS
 SELECT day,

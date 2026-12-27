@@ -2,12 +2,14 @@
 waited for you) for whole days. Everything here can be recomputed from `events` at any time."""
 import json
 import re
+import zlib
 from bisect import bisect_right
 from collections import Counter
 from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from .common import config
+from .common import CONFIG, config
 
 COUNTS = ("keys", "clicks", "scrolls", "moved_px")
 MAX_WAIT_MS = 12 * 3_600_000
@@ -162,8 +164,20 @@ def waits(db, timeline, start, end):
             for kind, d, since, until in found]
 
 
+def version():
+    """Changes with the settings and with this file, which are what the derived tables depend on."""
+    return zlib.crc32(CONFIG.read_bytes() + Path(__file__).read_bytes())
+
+
+def stale_days(db):
+    """Days with events that were never derived, or with other settings."""
+    return [r[0] for r in db.execute(
+        "SELECT DISTINCT date(start/1000,'unixepoch','localtime') AS day FROM events "
+        "WHERE day NOT IN (SELECT day FROM built WHERE version=?) ORDER BY day", (version(),))]
+
+
 def rebuild(db, days):
-    conf = config()
+    conf, current = config(), version()
     for day in days:
         start, end = day_bounds(day)
         rows = segments(db, start, end, conf)
@@ -177,4 +191,5 @@ def rebuild(db, days):
         for kind, session, origin, repo, since, until, seen, tracked, here, elsewhere, away, top in waiting:
             db.execute("INSERT INTO waits VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (day, kind, session, origin, repo, since, seen, until, tracked, here, elsewhere, away, top))
+        db.execute("INSERT OR REPLACE INTO built VALUES(?,?)", (day, current))
         db.execute("COMMIT")

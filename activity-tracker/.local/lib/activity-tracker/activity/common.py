@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import time
+import zlib
 from pathlib import Path
 
 HOME = Path.home()
@@ -45,6 +46,7 @@ CREATE TABLE IF NOT EXISTS waits (
   tracked INTEGER NOT NULL,                    -- 1 if the recorder ran the whole time
   here_ms INTEGER, elsewhere_ms INTEGER, away_ms INTEGER, elsewhere_top TEXT);
 CREATE INDEX IF NOT EXISTS waits_day ON waits(day);
+CREATE TABLE IF NOT EXISTS built (day TEXT PRIMARY KEY, version INTEGER NOT NULL);  -- see timeline.stale_days
 """
 
 
@@ -67,7 +69,17 @@ def connect():
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
     db.executescript(SCHEMA)
-    db.executescript((Path(__file__).parent / "views.sql").read_text())
+    views = (Path(__file__).parent / "views.sql").read_text()
+    version = zlib.crc32(views.encode()) & 0x7FFFFFFF
+    if db.execute("PRAGMA user_version").fetchone()[0] != version:
+        # In one transaction, so a dashboard reading meanwhile never finds a view missing.
+        db.executescript(f"BEGIN IMMEDIATE; {views}; PRAGMA user_version={version}; COMMIT;")
+    return db
+
+
+def connect_readonly():
+    db = sqlite3.connect(f"file:{DATA / 'activity.db'}?mode=ro", uri=True, timeout=20)
+    db.row_factory = sqlite3.Row
     return db
 
 

@@ -4,6 +4,7 @@
   "passive_ok": ["meet\\.google\\.com", "teams\\.microsoft\\.com", "zoom", "youtube\\.com"],
   "redact_params": "(?i)^(code|state|token|.*_token|.*secret.*|password|passwd|api_?key|key|sig|signature|x-amz-.*|session|sid|jwt|assertion|samlresponse)$",
   "claude_dirs": {"host": "~/.claude", "container": "~/.claude-neocargo"},
+  "colored": ["agents", "code review", "tickets", "chat & mail", "web", "terminal", "ai web"],
   "categories": [
     {"category": "agents", "app": "herdr-app", "has_session": true},
     {"category": "terminal", "app": "herdr-app|kitty|gnome-terminal"},

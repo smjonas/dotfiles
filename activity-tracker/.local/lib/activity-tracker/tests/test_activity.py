@@ -11,7 +11,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ["ACTIVITY_CONFIG"] = str(ROOT.parents[2] / ".config/activity-tracker/config.json")
 
-from activity import claude_logs, common, firefox, recorder, timeline, x11  # noqa: E402
+from activity import board, claude_logs, common, firefox, recorder, timeline, x11  # noqa: E402
 
 DAY = "2026-12-01"
 T0 = timeline.day_bounds(DAY)[0] + 9 * 3_600_000
@@ -46,7 +46,7 @@ def desk(db, until=1000):
     put(db, "input", "counts", 150, 159, scrolls=3)
     put(db, "input", "counts", 201, 230, keys=20)
     put(db, "claude", "turn", 10, 100, session="s1", origin="container", repo="r")
-    put(db, "claude", "prompt", 230, 230, session="s1", human=True)
+    put(db, "claude", "prompt", 230, 230, session="s1", origin="container", repo="r", human=True)
 
 
 def test_scrolling_belongs_to_the_page_in_front(db):
@@ -162,3 +162,27 @@ def test_transcripts_import_once_without_prompt_text(db, tmp_path, monkeypatch):
     assert [(e["kind"], e["end"] - e["start"]) for e in events] == [("prompt", 0), ("turn", 5000), ("question", 60_000)]
     assert "secret" not in json.dumps(events)
     assert rows(db, "SELECT origin, title, repo FROM sessions") == [{"origin": "container", "title": "T", "repo": "repo"}]
+
+
+def test_days_are_derived_again_when_settings_change(db, monkeypatch):
+    desk(db)
+    assert timeline.stale_days(db) == [DAY]
+    timeline.rebuild(db, [DAY])
+    assert timeline.stale_days(db) == []
+    monkeypatch.setattr(timeline, "version", lambda: 1)
+    assert timeline.stale_days(db) == [DAY]
+
+
+def test_board_shows_the_day(db):
+    desk(db)
+    timeline.rebuild(db, [DAY])
+    found = board.day_board(db, DAY)
+    [session] = found["sessions"]
+    assert session["turns"] == [[T0 + 10 * S, T0 + 100 * S]]
+    assert session["waits"][0][:3] == [T0 + 100 * S, T0 + 230 * S, T0 + 200 * S]
+    assert found["waits"]["median_unseen"] == 100 * S and found["from"] == T0 and found["to"] == T0 + 4 * 3_600_000
+    assert [f[3] for f in found["focus"]] == ["agents", "code review", "agents"]
+
+
+def test_short_intervals_are_swallowed():
+    assert board.merge([[0, 100, "a"], [100, 103, "b"], [103, 200, "a"], [400, 500, "a"]], 10) == [[0, 200, "a"], [400, 500, "a"]]

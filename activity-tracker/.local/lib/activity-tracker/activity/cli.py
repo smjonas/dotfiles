@@ -1,22 +1,22 @@
 """activity: record and analyse what happens on this machine. Everything stays in one local database.
 
   activity day [DATE] [--json]   what a day looked like (DATE: today, yesterday or 2026-12-28)
+  activity board [DATE | DAYS]   the same as drawable JSON: one day, or the last DAYS days (herdr's Activity tab)
   activity status                is it recording, and what came in last
   activity sql "SELECT …"        query the database read-only (tables and views: see README) [--json]
   activity pause | resume        stop and continue recording
   activity forget FROM TO        delete what was recorded between two times ("2026-12-28 14:00")
-  activity rebuild               recompute every day after changing config.json
+  activity rebuild               recompute every day now (happens by itself after changing config.json)
   activity refresh, record       what the service runs
 """
 import argparse
 import json
-import sqlite3
 import statistics
 import sys
 from datetime import datetime, timedelta
 
-from . import claude_logs, firefox, timeline
-from .common import DATA, PAUSE, connect, now_ms
+from . import board, claude_logs, firefox, timeline
+from .common import DATA, PAUSE, connect, connect_readonly, now_ms
 
 
 def day_name(text):
@@ -28,7 +28,7 @@ def day_name(text):
 def refresh(db):
     claude_logs.run(db)
     firefox.run(db)
-    timeline.rebuild(db, [day_name("yesterday"), day_name("today")])
+    timeline.rebuild(db, sorted({*timeline.stale_days(db), day_name("yesterday"), day_name("today")}))
 
 
 def all_days(db):
@@ -97,7 +97,7 @@ def status(db):
 
 def main():
     parser = argparse.ArgumentParser(prog="activity", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["day", "status", "sql", "pause", "resume", "forget", "rebuild", "refresh", "record"])
+    parser.add_argument("command", choices=["day", "status", "sql", "pause", "resume", "forget", "rebuild", "board", "refresh", "record"])
     parser.add_argument("args", nargs="*")
     parser.add_argument("--json", action="store_true")
     options = parser.parse_args()
@@ -105,6 +105,12 @@ def main():
     if command == "record":
         from . import recorder
         return recorder.run()
+    if command == "board":
+        what = args[0] if args else "today"
+        db = connect_readonly()
+        result = board.history_board(db, int(what)) if what.isdigit() else board.day_board(db, day_name(what))
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        return 0
     db = connect()
     if command == "refresh":
         refresh(db)
@@ -117,9 +123,7 @@ def main():
     elif command == "status":
         status(db)
     elif command == "sql":
-        readonly = sqlite3.connect(f"file:{DATA / 'activity.db'}?mode=ro", uri=True)
-        readonly.row_factory = sqlite3.Row
-        rows = [dict(r) for r in readonly.execute(args[0])]
+        rows = [dict(r) for r in connect_readonly().execute(args[0])]
         print(json.dumps(rows, ensure_ascii=False, indent=2) if options.json else table(rows), end="")
     elif command == "pause":
         PAUSE.touch()
