@@ -59,6 +59,7 @@ alias l1='git log -n 1'
 
 # Claude Code
 alias cc='claude-neocargo'
+alias claude='claude-neocargo --host'  # claude on the host, with /toggle to and from cc
 alias cu='claude-neocargo "/usage"'
 
 # Work

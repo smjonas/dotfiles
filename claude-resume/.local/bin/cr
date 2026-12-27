@@ -23,7 +23,7 @@ from pathlib import Path
 
 HOME = Path.home()
 SOURCES = {  # origin -> (projects dir, resume command)
-    "h": (HOME / ".claude/projects", ["claude"]),
+    "h": (HOME / ".claude/projects", ["claude-neocargo", "--host"]),
     "c": (HOME / ".claude-neocargo/projects", ["claude-neocargo"]),
 }
 # Folders whose subfolders are projects (shown relative to it, e.g. "consignment-service")
