@@ -42,8 +42,8 @@ def desk(db, until=1000):
     put(db, "window", "focus", 50, 200, app="firefox", title="x", url="https://gitlab.com/a/-/merge_requests/1?x=1")
     put(db, "window", "focus", 200, until, app="herdr-app", title="Herdr")
     put(db, "input", "counts", 0, 9, keys=5)
-    put(db, "input", "counts", 60, 69, scrolls=7)
-    put(db, "input", "counts", 150, 159, scrolls=3)
+    put(db, "input", "counts", 60, 69, scrolls=7, scroll_ms=2000)
+    put(db, "input", "counts", 150, 159, scrolls=3, scroll_ms=1000)
     put(db, "input", "counts", 201, 230, keys=20)
     put(db, "claude", "turn", 10, 100, session="s1", origin="container", repo="r")
     put(db, "claude", "prompt", 230, 230, session="s1", origin="container", repo="r", human=True)
@@ -53,7 +53,7 @@ def test_scrolling_belongs_to_the_page_in_front(db):
     desk(db)
     timeline.rebuild(db, [DAY])
     site = rows(db, "SELECT * FROM v_sites")
-    assert [(r["host"], r["scrolls"], r["keys"]) for r in site] == [("gitlab.com", 10, 0)]
+    assert [(r["host"], r["scrolling_s"], r["keys"]) for r in site] == [("gitlab.com", 3, 0)]
     assert rows(db, "SELECT DISTINCT category FROM segments WHERE host IS NOT NULL") == [{"category": "code review"}]
 
 
@@ -186,3 +186,22 @@ def test_board_shows_the_day(db):
 
 def test_short_intervals_are_swallowed():
     assert board.merge([[0, 100, "a"], [100, 103, "b"], [103, 200, "a"], [400, 500, "a"]], 10) == [[0, 200, "a"], [400, 500, "a"]]
+
+
+def test_scrolling_is_timed_not_only_counted(db):
+    counts = recorder.Input(db)
+    for now in (5000, 5250, 5500, 9000):  # three steps in half a second, a pause, one more
+        counts.add("scrolls", now)
+    counts.store()
+    [event] = rows(db, "SELECT data FROM events")
+    assert json.loads(event["data"]) == {"scrolls": 4, "scroll_ms": 200 + 500 + 200}
+
+
+def test_an_older_database_gets_the_new_column(db):
+    desk(db)
+    timeline.rebuild(db, [DAY])
+    db.executescript("DROP TABLE segments; CREATE TABLE segments(start, end, day);")
+    again = common.connect()
+    assert timeline.stale_days(again) == [DAY]
+    timeline.rebuild(again, [DAY])
+    assert rows(again, "SELECT sum(scroll_ms) AS ms FROM segments") == [{"ms": 3000}]

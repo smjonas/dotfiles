@@ -12,6 +12,8 @@ FLUSH_MS = 10_000      # how much is lost at most if the machine dies
 SUSPEND_MS = 15_000    # a longer pause between two ticks means the machine slept
 BUCKET_MS = 10_000     # input is counted per this long, and per focused window
 REFRESH_S = 120
+SCROLL_PAUSE_MS = 1000  # wheel steps closer than this are one stretch of scrolling
+SCROLL_STEP_MS = 200    # what the first step of a stretch counts for
 
 
 class Intervals:
@@ -54,6 +56,7 @@ class Input:
 
     def __init__(self, db):
         self.db, self.counts, self.start, self.last, self.first_key = db, {}, 0, 0, None
+        self.scrolled = 0  # when the last wheel step was
 
     def add(self, what, now, amount=1):
         if self.counts and now - self.start >= BUCKET_MS:
@@ -62,6 +65,10 @@ class Input:
             self.start = now
         self.counts[what] = self.counts.get(what, 0) + amount
         self.last = now
+        if what == "scrolls":
+            since = now - self.scrolled
+            self.counts["scroll_ms"] = self.counts.get("scroll_ms", 0) + (since if since < SCROLL_PAUSE_MS else SCROLL_STEP_MS)
+            self.scrolled = now
         if what == "keys" and self.first_key is None:
             self.first_key = now
 

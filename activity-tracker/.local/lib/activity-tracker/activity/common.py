@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS segments (
   app TEXT, title TEXT, url TEXT, host TEXT, category TEXT,
   space TEXT, tab TEXT, terminal TEXT, agent_state TEXT,
   session TEXT, origin TEXT, repo TEXT,
-  keys INTEGER NOT NULL, clicks INTEGER NOT NULL, scrolls INTEGER NOT NULL, moved_px INTEGER NOT NULL);
+  keys INTEGER NOT NULL, clicks INTEGER NOT NULL, scrolls INTEGER NOT NULL, scroll_ms INTEGER NOT NULL, moved_px INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS segments_start ON segments(start);
 CREATE INDEX IF NOT EXISTS segments_day ON segments(day);
 CREATE TABLE IF NOT EXISTS waits (
@@ -68,6 +68,9 @@ def connect():
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
+    columns = [r["name"] for r in db.execute("PRAGMA table_info(segments)")]
+    if columns and "scroll_ms" not in columns:
+        db.executescript("BEGIN IMMEDIATE; DROP TABLE segments; DELETE FROM built; COMMIT;")  # derived: comes back
     db.executescript(SCHEMA)
     views = (Path(__file__).parent / "views.sql").read_text()
     version = zlib.crc32(views.encode()) & 0x7FFFFFFF

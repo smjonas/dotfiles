@@ -60,7 +60,7 @@ def summary(db, day):
         "total": (rows("SELECT * FROM v_days WHERE day=?") or [None])[0],
         "switches_per_active_hour": round(sum(a != b for a, b in zip(places, places[1:])) / hours, 1) if hours > 0.1 else None,
         "categories": rows("SELECT category, minutes FROM v_categories WHERE day=? ORDER BY minutes DESC"),
-        "sites": rows("SELECT host, active_min, quiet_min, scrolls, keys, clicks FROM v_sites WHERE day=? ORDER BY active_min DESC LIMIT 12"),
+        "sites": rows("SELECT host, active_min, quiet_min, scrolling_s, keys, clicks FROM v_sites WHERE day=? ORDER BY active_min DESC LIMIT 12"),
         "sessions": rows("SELECT session, origin, repo, title, active_min, quiet_min FROM v_sessions WHERE day=? ORDER BY active_min DESC LIMIT 12"),
         "claude": rows("SELECT origin, count(*) AS sessions, sum(prompts) AS prompts, sum(turns) AS turns, round(sum(agent_min),1) AS agent_min, "
                        "sum(interrupts) AS interrupts, sum(rejected) AS rejected, sum(questions) AS questions FROM v_claude WHERE day=? GROUP BY origin"),

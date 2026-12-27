@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from .common import CONFIG, config
 
-COUNTS = ("keys", "clicks", "scrolls", "moved_px")
+COUNTS = ("keys", "clicks", "scrolls", "scroll_ms", "moved_px")
 MAX_WAIT_MS = 12 * 3_600_000
 
 

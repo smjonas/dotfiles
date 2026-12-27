@@ -6,7 +6,7 @@ SELECT day,
   round(sum(CASE WHEN presence='quiet' THEN end-start ELSE 0 END)/3600000.0, 2) AS quiet_h,
   round(sum(CASE WHEN presence IN ('away','locked') THEN end-start ELSE 0 END)/3600000.0, 2) AS away_h,
   round(sum(CASE WHEN presence IN ('active','quiet') AND agent_state='working' THEN end-start ELSE 0 END)/3600000.0, 2) AS watching_agent_h,
-  sum(keys) AS keys, sum(clicks) AS clicks, sum(scrolls) AS scrolls
+  sum(keys) AS keys, sum(clicks) AS clicks, round(sum(scroll_ms)/60000.0, 1) AS scrolling_min
 FROM segments GROUP BY day;
 
 DROP VIEW IF EXISTS v_categories;
@@ -19,7 +19,7 @@ CREATE VIEW v_sites AS
 SELECT day, host,
   round(sum(CASE WHEN presence='active' THEN end-start ELSE 0 END)/60000.0, 1) AS active_min,
   round(sum(CASE WHEN presence='quiet' THEN end-start ELSE 0 END)/60000.0, 1) AS quiet_min,
-  sum(scrolls) AS scrolls, sum(keys) AS keys, sum(clicks) AS clicks
+  round(sum(scroll_ms)/1000.0) AS scrolling_s, sum(keys) AS keys, sum(clicks) AS clicks
 FROM segments WHERE host IS NOT NULL GROUP BY day, host;
 
 DROP VIEW IF EXISTS v_sessions;

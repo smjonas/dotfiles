@@ -92,8 +92,8 @@ def wait_summary(waits):
 def input_bins(segments):
     bins = {}
     for s in segments:
-        row = bins.setdefault(s["start"] - s["start"] % BIN, [0, 0, 0])
-        for i, name in enumerate(("keys", "clicks", "scrolls")):
+        row = bins.setdefault(s["start"] - s["start"] % BIN, [0, 0, 0, 0])
+        for i, name in enumerate(("keys", "clicks", "scrolls", "scroll_ms")):
             row[i] += s[name]
     return [[at, *row] for at, row in sorted(bins.items()) if any(row)]
 
@@ -116,9 +116,9 @@ def day_board(db, day):
         categories[s["category"]] += s["end"] - s["start"]
     for s in segments:
         if s["host"] and s["presence"] in ("active", "quiet"):
-            site = sites.setdefault(s["host"], {"host": s["host"], "category": s["category"], "active": 0, "quiet": 0, "scrolls": 0, "keys": 0})
+            site = sites.setdefault(s["host"], {"host": s["host"], "category": s["category"], "active": 0, "quiet": 0, "scroll_ms": 0, "keys": 0})
             site[s["presence"]] += s["end"] - s["start"]
-            site["scrolls"] += s["scrolls"]
+            site["scroll_ms"] += s["scroll_ms"]
             site["keys"] += s["keys"]
     places = [(s["app"], s["host"], s["session"]) for s in active]
     active_ms = sum(categories.values())

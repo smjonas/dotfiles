@@ -62,7 +62,7 @@ For another one: read `activity day --json`, or open the database read-only. Tim
 |---|---|
 | system / running, locked | |
 | window / focus | app, title, url, url_choices |
-| input / counts | keys, clicks, scrolls, moved_px, first_key (up to 10 s, one place) |
+| input / counts | keys, clicks, scrolls (wheel steps), scroll_ms (time spent scrolling), moved_px, first_key (up to 10 s, one place) |
 | herdr / focus, agent | space, tab, tab_id, terminal; agent also app, state |
 | claude / session | session, origin, terminal, cwd, repo, status |
 | claude / prompt, turn, interrupt, denial, question | session, origin, repo, branch; prompt: human, how, chars; denial: why; question: tool |
