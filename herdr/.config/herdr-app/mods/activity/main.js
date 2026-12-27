@@ -17,7 +17,7 @@ export default class Activity extends View {
   init(p, cx) {
     this.mode = "day"; this.day = props()?.day ?? p?.day ?? dayKey(new Date()); this.width = 1400;
     this.board = this.history = this.error = this.hover = null;
-    this.off = new Set(); // the categories greyed out
+    this.picked = null; // the one category in color, or null for all
     this.handle = cx.focus_handle();
     if (props()?.overlay) return checking() ? undefined : this.openTab();
     this.load(cx);
@@ -94,7 +94,7 @@ export default class Activity extends View {
 
   go(day, cx) {
     if (day > dayKey(new Date())) return;
-    Object.assign(this, { mode: "day", day, board: null, hover: null, off: new Set(), allRows: false });
+    Object.assign(this, { mode: "day", day, board: null, hover: null, picked: null, allRows: false });
     this.load(cx); cx.notify();
   }
 
@@ -104,7 +104,8 @@ export default class Activity extends View {
     this.load(cx); cx.notify();
   }
 
-  toggle(name, cx) { if (!this.off.delete(name)) this.off.add(name); this.arrange(); cx.notify(); }
+  pick(name, cx) { this.picked = this.picked === name ? null : name; this.arrange(); cx.notify(); }
+  greyed(category) { return this.picked !== null && this.picked !== category; }
   toggleRows(cx) { this.allRows = !this.allRows; this.hover = null; this.arrange(); cx.notify(); }
 
   /** Redraws only when the pointer reaches another item: a redraw covers the whole window. */

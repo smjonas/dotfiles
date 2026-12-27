@@ -11,7 +11,7 @@ const NARROW = 1000;
 const labelWidth = (view) => (view.width < NARROW ? 170 : 280);
 const plotWidth = (view) => view.width - 90 - labelWidth(view); // less the page's and the card's padding
 
-// ---- Geometry: computed once per loaded day, and again when a category is greyed out ----
+// ---- Geometry: computed once per loaded day, and again when a category is picked ----
 
 /** The parts of the timeline as { top, height, items }, and the paths to paint. */
 export function layoutDay(view, t) {
@@ -28,7 +28,7 @@ export function layoutDay(view, t) {
 
   const byFill = new Map();
   for (const f of b.focus) {
-    const off = view.off.has(f[3]), color = off ? t.dim : colorOf(t, b.colored, f[3]);
+    const off = view.greyed(f[3]), color = off ? t.dim : colorOf(t, b.colored, f[3]);
     const quiet = f[2] === "quiet";
     const key = `${color}|${quiet}|${off}`;
     if (!byFill.has(key)) byFill.set(key, { fill: faded(color, (quiet ? 0.35 : 1) * (off ? 0.3 : 1)), list: [] });
@@ -173,8 +173,8 @@ function timeline(view, t, b) {
       .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => view.toggleRows(cx))
       .child(view.allRows ? "Show the busiest sessions only" : `Show ${g.hidden} more sessions`)))
     .child(h_flex().flex_wrap().gap(16).pt(2).text_size(11.5)
-      .children(shown.map((c) => legend(t, view.off.has(c) ? faded(t.dim, 0.3) : colorOf(t, b.colored, c), c)))
-      .when(others, (el) => el.child(legend(t, t.dim, "other")))
+      .children(shown.map((c) => legend(t, view.greyed(c) ? faded(t.dim, 0.3) : colorOf(t, b.colored, c), c)))
+      .when(others, (el) => el.child(legend(t, view.picked && b.colored.includes(view.picked) ? faded(t.dim, 0.3) : t.dim, "other")))
       .when(b.sessions.length > 0, (el) => el
         .when(b.focus.length > 0, (l) => l.child(div().w(1).h(14).bg(t.border)))
         .child(legend(t, colorOf(t, b.colored, "agents"), "Claude works"))
@@ -218,12 +218,12 @@ function barRow(t, name, share, color, value, ink) {
 
 function whereTo(view, t, b, narrow) {
   const most = Math.max(1, ...b.categories.map((c) => c[1]));
-  const el = card(t, "Where your time went", b.categories.length ? "active time; click a row to grey it out, here and in the timeline" : "");
+  const el = card(t, "Where your time went", b.categories.length ? "active time; click a row to see only that one, here and in the timeline" : "");
   if (!b.categories.length) return width(el, narrow).child(empty(t, b.recorded ? "Nothing yet." : "Not recorded on this day."));
   return width(el, narrow)
     .child(v_flex().children(b.categories.map(([name, ms]) => div().id(`cat-${name}`).px(6).mx(-6).rounded(6).cursor_pointer()
-      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => view.toggle(name, cx))
-      .child(barRow(t, name, ms / most, view.off.has(name) ? faded(t.dim, 0.3) : colorOf(t, b.colored, name), span(ms), view.off.has(name) ? t.dim : t.foreground)))))
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => view.pick(name, cx))
+      .child(barRow(t, name, ms / most, view.greyed(name) ? faded(t.dim, 0.3) : colorOf(t, b.colored, name), span(ms), view.greyed(name) ? t.dim : t.foreground)))))
     .when(b.places.length > 0, (c) => c
       .child(div().h(1).bg(t.border))
       .child(siteRow(t, "Site or program", ["active", "no input", "scrolling", "keys"], t.dim))
