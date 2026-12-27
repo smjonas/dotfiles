@@ -7,6 +7,10 @@
   "colored": ["agents", "code review", "tickets", "chat & mail", "web", "terminal", "ai web"],
   "categories": [
     {"category": "agents", "app": "herdr-app", "has_session": true},
+    {"category": "agents", "program": "^(claude|codex|pi$|gemini)"},
+    {"category": "code review", "program": "^(herdr:review|lazygit|tig)$"},
+    {"category": "editor", "program": "^(n?vim|nano)$"},
+    {"category": "activity tracker", "program": "^herdr:activity$"},
     {"category": "terminal", "app": "herdr-app|kitty|gnome-terminal"},
     {"category": "code review", "url": "/-/merge_requests/|github\\.com/.+/pull/"},
     {"category": "ci", "url": "/-/(pipelines|jobs)|github\\.com/.+/actions"},

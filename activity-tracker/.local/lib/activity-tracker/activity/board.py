@@ -6,7 +6,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 
 from .common import config, now_ms
-from .timeline import day_bounds, load
+from .timeline import day_bounds, load, place_name
 
 HOUR = 3_600_000
 BIN = 5 * 60_000
@@ -28,16 +28,8 @@ def merge(rows, tolerance):
     return out
 
 
-def place(segment):
-    if segment["host"]:
-        return segment["host"]
-    if segment["session"]:
-        return segment["repo"]
-    return "terminal" if segment["app"] == "herdr-app" else segment["app"]
-
-
 def focus(segments, tolerance):
-    rows = [[s["start"], s["end"], s["presence"], s["category"], place(s)]
+    rows = [[s["start"], s["end"], s["presence"], s["category"], place_name(s)]
             for s in segments if s["presence"] in ("active", "quiet")]
     return merge(rows, tolerance)
 
@@ -115,8 +107,9 @@ def day_board(db, day):
     for s in active:
         categories[s["category"]] += s["end"] - s["start"]
     for s in segments:
-        if s["host"] and s["presence"] in ("active", "quiet"):
-            site = sites.setdefault(s["host"], {"host": s["host"], "category": s["category"], "active": 0, "quiet": 0, "scroll_ms": 0, "keys": 0})
+        if not s["session"] and s["app"] and s["presence"] in ("active", "quiet"):
+            name = place_name(s)
+            site = sites.setdefault(name, {"name": name, "category": s["category"], "active": 0, "quiet": 0, "scroll_ms": 0, "keys": 0})
             site[s["presence"]] += s["end"] - s["start"]
             site["scroll_ms"] += s["scroll_ms"]
             site["keys"] += s["keys"]
@@ -132,7 +125,7 @@ def day_board(db, day):
         "waits": wait_summary(waits),
         "focus": focus(segments, (last - first) // 700), "input": input_bins(segments), "bin": BIN,
         "categories": categories.most_common(), "sessions": rows,
-        "sites": sorted(sites.values(), key=lambda s: -s["active"])[:8],
+        "places": sorted(sites.values(), key=lambda s: -s["active"])[:10],
     }
 
 

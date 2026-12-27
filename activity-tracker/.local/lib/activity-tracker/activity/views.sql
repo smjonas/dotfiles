@@ -22,6 +22,14 @@ SELECT day, host,
   round(sum(scroll_ms)/1000.0) AS scrolling_s, sum(keys) AS keys, sum(clicks) AS clicks
 FROM segments WHERE host IS NOT NULL GROUP BY day, host;
 
+-- What runs in herdr's terminals, and herdr's own tabs (herdr:review).
+DROP VIEW IF EXISTS v_programs;
+CREATE VIEW v_programs AS
+SELECT day, program,
+  round(sum(CASE WHEN presence='active' THEN end-start ELSE 0 END)/60000.0, 1) AS active_min,
+  round(sum(CASE WHEN presence='quiet' THEN end-start ELSE 0 END)/60000.0, 1) AS quiet_min, sum(keys) AS keys
+FROM segments WHERE program IS NOT NULL GROUP BY day, program;
+
 DROP VIEW IF EXISTS v_sessions;
 CREATE VIEW v_sessions AS
 SELECT s.day, s.session, s.origin, s.repo, x.title,

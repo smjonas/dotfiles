@@ -43,7 +43,7 @@ journalctl --user -u activity-tracker -n 20
 - Offline: the service can only create unix sockets (`RestrictAddressFamilies` in the unit), which
   also holds for everything it starts. Nothing listens on a port. Commands you run by hand contain no
   network code, but aren't sandboxed.
-- Keys are counted, never identified. Prompt text isn't stored, only its length.
+- Programs in herdr are stored by name, never with their arguments. Keys are counted, never identified. Prompt text isn't stored, only its length.
 - Full URLs are stored, except the values of parameters that hold credentials (`redact_params`) and
   `user:password@`. Private windows are stored as "(private window)".
 - The database is `~/.local/share/activity-tracker/activity.db`, readable only by me, not encrypted.
@@ -73,11 +73,11 @@ order of the mod's palette; the rest are gray.
 For another one: read `activity day --json`, or open the database read-only. Times are milliseconds since the epoch.
 
 - **`segments`**: the timeline, no overlaps. `presence`, `app`, `title`, `url`, `host`, `category`, herdr
-  `space`/`tab`/`terminal`, `agent_state`, Claude `session`/`origin`/`repo`, and input counts.
+  `space`/`tab`/`terminal`/`program`, `agent_state`, Claude `session`/`origin`/`repo`, and input counts.
 - **`waits`**: an agent `finished` or was `blocked` at `since`, I first looked at `seen`, and `answered`.
   `here_ms`, `elsewhere_ms`, `away_ms` and `elsewhere_top` say where the time went. They are empty
   when `tracked` is 0 (the recorder wasn't running).
-- **Views**: `v_days`, `v_categories`, `v_sites`, `v_sessions`, `v_claude`.
+- **Views**: `v_days`, `v_categories`, `v_sites`, `v_programs`, `v_sessions`, `v_claude`.
 - **`sessions`**: title, repo, branch and origin (`host` or `container`) per Claude session.
 - **`events`**: raw. `data` is JSON:
 
@@ -86,7 +86,7 @@ For another one: read `activity day --json`, or open the database read-only. Tim
 | system / running, locked | |
 | window / focus | app, title, url, url_choices |
 | input / counts | keys, clicks, scrolls (wheel steps), scroll_ms (time spent scrolling), moved_px, first_key (up to 10 s, one place) |
-| herdr / focus, agent | space, tab, tab_id, terminal; agent also app, state |
+| herdr / focus, agent | space, tab, tab_id, terminal; focus also program (`nvim`, or `herdr:review` for a mod); agent also app, state |
 | claude / session | session, origin, terminal, cwd, repo, status |
 | claude / prompt, turn, interrupt, denial, question | session, origin, repo, branch; prompt: human, how, chars; denial: why; question: tool |
 

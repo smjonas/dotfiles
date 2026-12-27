@@ -11,7 +11,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ["ACTIVITY_CONFIG"] = str(ROOT.parents[2] / ".config/activity-tracker/config.json")
 
-from activity import board, claude_logs, common, firefox, recorder, timeline, x11  # noqa: E402
+from activity import board, claude_logs, common, firefox, recorder, sources, timeline, x11  # noqa: E402
 
 DAY = "2026-12-01"
 T0 = timeline.day_bounds(DAY)[0] + 9 * 3_600_000
@@ -215,3 +215,38 @@ def test_a_turn_past_midnight_waits_once_and_is_split(db):
     timeline.rebuild(db, days)
     assert [w["day"] for w in rows(db, "SELECT day FROM waits")] == ["2026-12-02"]
     assert [board.day_board(db, d)["agents"] for d in days] == [60 * S, 40 * S]
+
+
+def test_programs_in_herdr_get_their_own_category(db):
+    put(db, "system", "running", 0, 400)
+    put(db, "window", "focus", 0, 400, app="herdr-app", title="Herdr")
+    for i, program in enumerate(("nvim", "herdr:review", "zsh", None)):
+        put(db, "herdr", "focus", i * 100, i * 100 + 100, terminal=f"t{i}", program=program)
+        put(db, "input", "counts", i * 100, i * 100 + 99, keys=1)
+    timeline.rebuild(db, [DAY])
+    assert [s["category"] for s in rows(db, "SELECT category FROM segments ORDER BY start")] == [
+        "editor", "code review", "terminal", "terminal"]
+    assert [p["name"] for p in board.day_board(db, DAY)["places"]] == ["nvim", "review tab", "shell", "terminal"]
+
+
+def test_herdr_reports_the_program_or_the_mod(tmp_path, monkeypatch):
+    docs = tmp_path / "docs.json"
+    docs.write_text(json.dumps({"tabs": [{"root": {"children": [{"id": "p2", "content": {"mod": "review"}}]}}]}))
+    tabs = [{"id": "a", "name": "1", "terminals": [{"terminal": "t1", "pane": "p1", "status": None, "app": None}]},
+            {"id": "b", "name": "My branch", "terminals": []}]
+    status = {}
+
+    def answer(program, *args):
+        if args[0] == "get":
+            return {"foreground": {"name": "nvim", "argv": ["nvim", "secret"]}}
+        return {"spaces": [{"name": "Dev", "tabs": tabs}]} if args[0] == "ls" else status
+
+    monkeypatch.setattr(sources, "run_json", answer)
+    herdr = sources.Herdr(None, docs)
+    seen = []
+    for tab, pane in (("a", "p1"), ("b", "p2"), ("b", "p3")):
+        status.update(tab=tab, focused_pane=pane)
+        [focus] = herdr.sample().values()
+        seen.append((focus["terminal"], focus["program"]))
+        assert "secret" not in json.dumps(focus)
+    assert seen == [("t1", "nvim"), (None, "herdr:review"), (None, "herdr:my branch")]

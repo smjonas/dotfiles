@@ -64,8 +64,23 @@ def presence_track(inputs, end, conf):
     return Track(out)
 
 
-def categorize(rules, app, title, url, host, session):
-    values = {"app": app, "title": title, "url": url, "host": host}
+SHELLS = ("zsh", "bash", "sh", "fish")
+
+
+def place_name(segment):
+    """What to call where you were: the site, the session's repo, or the program."""
+    if segment["host"] or segment["session"]:
+        return segment["host"] or segment["repo"]
+    program = segment["program"]
+    if not program:
+        return "terminal" if segment["app"] == "herdr-app" else segment["app"]
+    if program.startswith("herdr:"):
+        return f"{program[6:]} tab"
+    return "shell" if program in SHELLS else program
+
+
+def categorize(rules, app, title, url, host, session, program=None):
+    values = {"app": app, "title": title, "url": url, "host": host, "program": program}
     for rule in rules:
         if rule.get("has_session") and not session:
             continue
@@ -106,9 +121,9 @@ def segments(db, start, end, conf):
             there = "quiet"
         row = {"presence": there, "app": app, "title": title, "url": url, "host": host,
                "category": None, "space": place.get("space"), "tab": place.get("tab"),
-               "terminal": place.get("terminal"), "agent_state": (agent or {}).get("state"),
+               "terminal": place.get("terminal"), "program": place.get("program"), "agent_state": (agent or {}).get("state"),
                **{k: (session or {}).get(k) for k in ("session", "origin", "repo")}}
-        row["category"] = categorize(conf["categories"], app, title, url, host, row["session"])
+        row["category"] = categorize(conf["categories"], app, title, url, host, row["session"], row["program"])
         if out and out[-1]["end"] == a and all(out[-1][k] == v for k, v in row.items()):
             out[-1]["end"] = b
         else:
@@ -138,7 +153,7 @@ def spent(timeline, session, since, until):
             seen = a if seen is None else seen
         else:
             elsewhere += b - a
-            places[s["host"] or (f"session {s['repo']}" if s["session"] else s["app"])] += b - a
+            places[f"session {s['repo']}" if s["session"] else place_name(s)] += b - a
     tracked = covered >= (until - since) * 0.95
     top = places.most_common(1)[0][0] if places else None
     return (seen, tracked, here, elsewhere, away, top) if tracked else (None, False, None, None, None, None)

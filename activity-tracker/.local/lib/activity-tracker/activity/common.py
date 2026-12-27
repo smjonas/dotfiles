@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS segments (
   start INTEGER NOT NULL, end INTEGER NOT NULL, day TEXT NOT NULL,
   presence TEXT NOT NULL,          -- active, quiet, away, locked
   app TEXT, title TEXT, url TEXT, host TEXT, category TEXT,
-  space TEXT, tab TEXT, terminal TEXT, agent_state TEXT,
+  space TEXT, tab TEXT, terminal TEXT, program TEXT, agent_state TEXT,
   session TEXT, origin TEXT, repo TEXT,
   keys INTEGER NOT NULL, clicks INTEGER NOT NULL, scrolls INTEGER NOT NULL, scroll_ms INTEGER NOT NULL, moved_px INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS segments_start ON segments(start);
@@ -58,6 +58,11 @@ def config():
     return json.loads(CONFIG.read_text())
 
 
+def columns(db, schema=""):
+    db.executescript(schema)
+    return [r[1] for r in db.execute("PRAGMA table_info(segments)")]
+
+
 def connect():
     DATA.mkdir(parents=True, exist_ok=True)
     DATA.chmod(0o700)
@@ -68,8 +73,7 @@ def connect():
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
-    columns = [r["name"] for r in db.execute("PRAGMA table_info(segments)")]
-    if columns and "scroll_ms" not in columns:
+    if columns(db) not in ([], columns(sqlite3.connect(":memory:"), SCHEMA)):
         db.executescript("BEGIN IMMEDIATE; DROP TABLE segments; DELETE FROM built; COMMIT;")  # derived: comes back
     db.executescript(SCHEMA)
     views = (Path(__file__).parent / "views.sql").read_text()

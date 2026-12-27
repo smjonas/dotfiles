@@ -10,6 +10,8 @@ from pathlib import Path
 from .common import HOME, repo_of
 
 HERDR = str(HOME / ".local/bin/herdr-app")
+HC = str(HOME / ".local/bin/hc")
+HERDR_DOCS = HOME / ".local/state/herdr-core/default/docs.json"
 PRIVATE = re.compile(r"Private Browsing|Privater Modus", re.I)
 
 
@@ -52,25 +54,63 @@ class Locked:
         return {("system", "locked", ""): {}} if "true" in out else {}
 
 
+def mods_by_pane(node):
+    """{pane id: mod name} for the panes in herdr-core's saved tabs that show a mod."""
+    found = {}
+    if isinstance(node, dict):
+        content = node.get("content")
+        if isinstance(content, dict) and content.get("mod") and node.get("id"):
+            found[node["id"]] = content["mod"]
+        for value in node.values():
+            found.update(mods_by_pane(value))
+    elif isinstance(node, list):
+        for value in node:
+            found.update(mods_by_pane(value))
+    return found
+
+
 class Herdr:
-    """The selected space, tab and terminal, and the status of every agent, on screen or not."""
+    """The selected space, tab and terminal, what runs in it, and the status of every agent, on
+    screen or not. `program` is a name like nvim or zsh, never its arguments (they can hold
+    secrets), or herdr:<mod> for a tab like Review."""
     every = 1
 
-    def __init__(self, x):
-        pass
+    def __init__(self, x, docs=HERDR_DOCS):
+        self.docs, self.read_at, self.mods = docs, None, {}
+
+    def mod(self, pane, tab):
+        """No command says which mod a pane shows, only herdr-core's own file; else the tab's name."""
+        try:
+            changed = self.docs.stat().st_mtime_ns
+            if changed != self.read_at:
+                self.mods, self.read_at = mods_by_pane(json.loads(self.docs.read_text())), changed
+        except (OSError, ValueError):
+            self.mods = {}
+        return f"herdr:{self.mods.get(pane) or (tab.get('name') or 'mod').lower()}"
+
+    @staticmethod
+    def program(terminal):
+        if terminal.get("app"):
+            return terminal["app"]
+        info = run_json(HC, "get", terminal["terminal"], "--json") or {}
+        return (info.get("foreground") or {}).get("name")
 
     def sample(self):
         tree, status = run_json(HERDR, "ls"), run_json(HERDR, "status")
         if not tree or not status:
             return {}
-        found = {}
+        found, focused = {}, status.get("focused_pane")
         for space in tree.get("spaces", []):
             for tab in space.get("tabs", []):
+                if focused and tab["id"] == status.get("tab"):  # a terminal below replaces this
+                    found["herdr", "focus", ""] = {
+                        "space": space.get("name"), "tab": tab.get("name"), "tab_id": tab["id"],
+                        "terminal": None, "program": self.mod(focused, tab)}
                 for terminal in tab.get("terminals", []):
                     where = {"space": space.get("name"), "tab": tab.get("name"), "tab_id": tab["id"],
                              "terminal": terminal["terminal"]}
-                    if terminal.get("pane") == status.get("focused_pane"):
-                        found["herdr", "focus", ""] = where
+                    if focused and terminal.get("pane") == focused:
+                        found["herdr", "focus", ""] = {**where, "program": self.program(terminal)}
                     if terminal.get("status"):
                         found["herdr", "agent", terminal["terminal"]] = {
                             **where, "app": terminal.get("app"), "state": terminal["status"]}
