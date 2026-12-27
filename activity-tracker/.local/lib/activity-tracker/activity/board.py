@@ -1,5 +1,5 @@
 """Data for drawing a day or a stretch of days: `activity board`. Only reads the database.
-Intervals are [start, end, …] in milliseconds, small ones merged into what a screen can show."""
+Intervals are [start, end, …] in milliseconds."""
 import json
 import statistics
 from collections import Counter
@@ -13,25 +13,32 @@ BIN = 5 * 60_000
 LIVE_MS = 30_000
 
 
-def merge(rows, tolerance):
-    """`rows`: [start, end, *what], sorted. Joins equal neighbours and swallows the very short."""
+def merge(rows, gap=0):
+    """`rows`: [start, end, *what], sorted. Joins neighbours that are equal and at most `gap` apart."""
     out = []
     for row in rows:
-        last = out[-1] if out else None
-        touching = last and row[0] - last[1] <= tolerance
-        if touching and (row[2:] == last[2:] or row[1] - row[0] < tolerance):
-            last[1] = max(last[1], row[1])
-        elif touching and last[1] - last[0] < tolerance:
-            out[-1] = [last[0], *row[1:]]
+        if out and row[2:] == out[-1][2:] and row[0] - out[-1][1] <= gap:
+            out[-1][1] = max(out[-1][1], row[1])
         else:
             out.append(list(row))
     return out
 
 
-def focus(segments, tolerance):
-    rows = [[s["start"], s["end"], s["presence"], s["category"], place_name(s)]
-            for s in segments if s["presence"] in ("active", "quiet")]
-    return merge(rows, tolerance)
+def sampled(rows, step):
+    """What took up most of each `step`, for when single intervals are too small to draw."""
+    steps = {}
+    for start, end, *what in rows:
+        at = start - start % step
+        while at < end:
+            steps.setdefault(at, Counter())[tuple(what)] += min(end, at + step) - max(start, at)
+            at += step
+    return merge([[at, at + step, *spent.most_common(1)[0][0]]
+                  for at, spent in sorted(steps.items()) if sum(spent.values()) >= step / 2])
+
+
+def focus(segments):
+    return merge([[s["start"], s["end"], s["presence"], s["category"], place_name(s)]
+                  for s in segments if s["presence"] in ("active", "quiet")])
 
 
 def sessions(db, start, end, now):
@@ -123,7 +130,7 @@ def day_board(db, day):
         "agents": sum(r["agent_ms"] for r in rows), "prompts": sum(r["prompts"] for r in rows),
         "switches": round(sum(a != b for a, b in zip(places, places[1:])) / (active_ms / HOUR)) if active_ms > HOUR / 4 else None,
         "waits": wait_summary(waits),
-        "focus": focus(segments, (last - first) // 700), "input": input_bins(segments), "bin": BIN,
+        "focus": focus(segments), "input": input_bins(segments), "bin": BIN,
         "categories": categories.most_common(), "sessions": rows,
         "places": sorted(sites.values(), key=lambda s: -s["active"])[:10],
     }
@@ -143,5 +150,5 @@ def history_board(db, days):
                     "active": sum(s["end"] - s["start"] for s in segments if s["presence"] == "active"),
                     "agents": sum(b - a for a, b in turns), "prompts": len(prompts), "sessions": len(set(prompts)),
                     "wait": wait_summary(waits)["median"],
-                    "focus": [r[:4] for r in focus(segments, 60_000)], "turns": merge(turns, 60_000)})
+                    "focus": sampled([r[:4] for r in focus(segments)], 2 * 60_000), "turns": merge(turns, 60_000)})
     return {"now": now_ms(), "colored": config()["colored"], "days": out}

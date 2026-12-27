@@ -184,8 +184,15 @@ def test_board_shows_the_day(db):
     assert [f[3] for f in found["focus"]] == ["agents", "code review", "agents"]
 
 
-def test_short_intervals_are_swallowed():
-    assert board.merge([[0, 100, "a"], [100, 103, "b"], [103, 200, "a"], [400, 500, "a"]], 10) == [[0, 200, "a"], [400, 500, "a"]]
+def test_a_day_keeps_every_interval_and_only_joins_equal_ones():
+    assert board.merge([[0, 100, "a"], [100, 103, "b"], [103, 200, "a"], [200, 300, "a"]]) == [
+        [0, 100, "a"], [100, 103, "b"], [103, 300, "a"]]
+
+
+def test_history_shows_what_took_most_of_each_step():
+    short = [[i * 10, i * 10 + 10, "b" if i % 3 else "a"] for i in range(20)]  # b is twice as common
+    assert board.sampled(short, 100) == [[0, 200, "b"]]
+    assert board.sampled([[0, 20, "a"]], 100) == []
 
 
 def test_scrolling_is_timed_not_only_counted(db):

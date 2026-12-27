@@ -23,6 +23,8 @@ export function layoutDay(view, t) {
   const tops = { ribbon: AXIS, input: AXIS + RIBBON + 6, rows: AXIS + RIBBON + 6 + INPUT + GAP };
   const height = tops.rows + Math.max(1, rows.length) * ROW;
   const wide = (l, r) => [l, Math.max(r, l + 0.0012)]; // a short turn still shows
+  // The picked category is a bit wider at least, and painted last, so even seconds of it are found.
+  const picked = (a, z, top, h) => { const [l, r, ...y] = box(a, z, top, h); return [l, Math.max(r, l + 0.004), ...y]; };
   const box = (a, z, top, h) => [...wide(x(a), x(z)), top / height, (top + h) / height];
   const layers = [];
 
@@ -31,10 +33,11 @@ export function layoutDay(view, t) {
     const off = view.greyed(f[3]), color = off ? t.dim : colorOf(t, b.colored, f[3]);
     const quiet = f[2] === "quiet";
     const key = `${color}|${quiet}|${off}`;
-    if (!byFill.has(key)) byFill.set(key, { fill: faded(color, (quiet ? 0.35 : 1) * (off ? 0.3 : 1)), list: [] });
-    byFill.get(key).list.push(quiet ? box(f[0], f[1], tops.ribbon + RIBBON * 0.35, RIBBON * 0.3) : box(f[0], f[1], tops.ribbon, RIBBON));
+    if (!byFill.has(key)) byFill.set(key, { off, fill: faded(color, (quiet ? 0.35 : 1) * (off ? 0.3 : 1)), list: [] });
+    const draw = view.picked === f[3] ? picked : box;
+    byFill.get(key).list.push(quiet ? draw(f[0], f[1], tops.ribbon + RIBBON * 0.35, RIBBON * 0.3) : draw(f[0], f[1], tops.ribbon, RIBBON));
   }
-  for (const { fill, list } of byFill.values()) layers.push([boxes(list), fill]);
+  for (const { fill, list } of [...byFill.values()].sort((p, q) => q.off - p.off)) layers.push([boxes(list), fill]);
 
   const amount = (bin) => bin[1] + bin[2] + bin[3];
   const most = Math.max(1, ...b.input.map(amount));
