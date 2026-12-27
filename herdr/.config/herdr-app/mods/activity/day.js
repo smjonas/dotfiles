@@ -11,7 +11,7 @@ const NARROW = 1000;
 const labelWidth = (view) => (view.width < NARROW ? 170 : 280);
 const plotWidth = (view) => view.width - 90 - labelWidth(view); // less the page's and the card's padding
 
-// ---- Geometry: computed once per loaded day, and again when a category is picked ----
+// ---- Geometry: computed once per loaded day, and again when a category is greyed out ----
 
 /** The parts of the timeline as { top, height, items }, and the paths to paint. */
 export function layoutDay(view, t) {
@@ -28,11 +28,10 @@ export function layoutDay(view, t) {
 
   const byFill = new Map();
   for (const f of b.focus) {
-    const color = colorOf(t, b.colored, f[3]);
-    const shown = !view.picked || view.picked === f[3];
+    const off = view.off.has(f[3]), color = off ? t.dim : colorOf(t, b.colored, f[3]);
     const quiet = f[2] === "quiet";
-    const key = `${color}|${quiet}|${shown}`;
-    if (!byFill.has(key)) byFill.set(key, { fill: faded(color, shown ? (quiet ? 0.35 : 1) : 0.12), list: [] });
+    const key = `${color}|${quiet}|${off}`;
+    if (!byFill.has(key)) byFill.set(key, { fill: faded(color, (quiet ? 0.35 : 1) * (off ? 0.3 : 1)), list: [] });
     byFill.get(key).list.push(quiet ? box(f[0], f[1], tops.ribbon + RIBBON * 0.35, RIBBON * 0.3) : box(f[0], f[1], tops.ribbon, RIBBON));
   }
   for (const { fill, list } of byFill.values()) layers.push([boxes(list), fill]);
@@ -174,7 +173,7 @@ function timeline(view, t, b) {
       .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => view.toggleRows(cx))
       .child(view.allRows ? "Show the busiest sessions only" : `Show ${g.hidden} more sessions`)))
     .child(h_flex().flex_wrap().gap(16).pt(2).text_size(11.5)
-      .children(shown.map((c) => legend(t, colorOf(t, b.colored, c), c)))
+      .children(shown.map((c) => legend(t, view.off.has(c) ? faded(t.dim, 0.3) : colorOf(t, b.colored, c), c)))
       .when(others, (el) => el.child(legend(t, t.dim, "other")))
       .when(b.sessions.length > 0, (el) => el
         .when(b.focus.length > 0, (l) => l.child(div().w(1).h(14).bg(t.border)))
@@ -210,22 +209,21 @@ function tooltip(t, b, g, tip) {
 }
 
 /** A row of a bar list: name, bar, value. */
-function barRow(t, name, share, color, value) {
+function barRow(t, name, share, color, value, ink) {
   return h_flex().h(26).gap(10).items_center()
-    .child(div().flex_none().w(130).truncate().text_size(12.5).text_color(t.foreground).child(name))
+    .child(div().flex_none().w(130).truncate().text_size(12.5).text_color(ink).child(name))
     .child(div().flex_1().min_w(0).h(10).child(div().h_full().min_w(2).w(`${(share * 100).toFixed(2)}%`).rounded_r(4).bg(color)))
     .child(div().flex_none().w(62).text_right().text_size(12.5).text_color(t.muted).child(value));
 }
 
 function whereTo(view, t, b, narrow) {
   const most = Math.max(1, ...b.categories.map((c) => c[1]));
-  const el = card(t, "Where your time went", b.categories.length ? "active time; click a row to find it in the timeline" : "");
+  const el = card(t, "Where your time went", b.categories.length ? "active time; click a row to grey it out, here and in the timeline" : "");
   if (!b.categories.length) return width(el, narrow).child(empty(t, b.recorded ? "Nothing yet." : "Not recorded on this day."));
   return width(el, narrow)
     .child(v_flex().children(b.categories.map(([name, ms]) => div().id(`cat-${name}`).px(6).mx(-6).rounded(6).cursor_pointer()
-      .bg(view.picked === name ? t.selected : t.surface).hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => view.pick(name, cx))
-      .child(barRow(t, name, ms / most, colorOf(t, b.colored, name), span(ms))))))
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => view.toggle(name, cx))
+      .child(barRow(t, name, ms / most, view.off.has(name) ? faded(t.dim, 0.3) : colorOf(t, b.colored, name), span(ms), view.off.has(name) ? t.dim : t.foreground)))))
     .when(b.places.length > 0, (c) => c
       .child(div().h(1).bg(t.border))
       .child(siteRow(t, "Site or program", ["active", "no input", "scrolling", "keys"], t.dim))
