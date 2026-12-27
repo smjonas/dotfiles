@@ -52,7 +52,7 @@ def sessions(db, start, end, now):
             "prompts": 0, "turns": [], "waits": [], "here": []})
 
     for a, b, d in load(db, "claude", "turn", start, end):
-        of(d["session"], d)["turns"].append([a, b])
+        of(d["session"], d)["turns"].append([max(a, start), min(b, end)])
     for a, _, d in load(db, "claude", "prompt", start, end):
         if d["human"] and a >= start:
             of(d["session"], d)["prompts"] += 1

@@ -205,3 +205,13 @@ def test_an_older_database_gets_the_new_column(db):
     assert timeline.stale_days(again) == [DAY]
     timeline.rebuild(again, [DAY])
     assert rows(again, "SELECT sum(scroll_ms) AS ms FROM segments") == [{"ms": 3000}]
+
+
+def test_a_turn_past_midnight_waits_once_and_is_split(db):
+    midnight = 15 * 3600  # seconds after T0, which is 9:00
+    put(db, "claude", "turn", midnight - 60, midnight + 40, session="s1", origin="host", repo="r")
+    put(db, "claude", "prompt", midnight + 100, midnight + 100, session="s1", origin="host", repo="r", human=True)
+    days = [DAY, "2026-12-02"]
+    timeline.rebuild(db, days)
+    assert [w["day"] for w in rows(db, "SELECT day FROM waits")] == ["2026-12-02"]
+    assert [board.day_board(db, d)["agents"] for d in days] == [60 * S, 40 * S]

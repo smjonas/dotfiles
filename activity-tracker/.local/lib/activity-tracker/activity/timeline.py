@@ -152,7 +152,7 @@ def waits(db, timeline, start, end):
         prompts.setdefault(data["session"], []).append((at, data["human"]))
     for _, finished, data in turns:
         following = next((p for p in prompts.get(data["session"], []) if p[0] >= finished), None)
-        if finished >= start and following and following[1] and following[0] - finished <= MAX_WAIT_MS:
+        if start <= finished < end and following and following[1] and following[0] - finished <= MAX_WAIT_MS:
             found.append(("finished", data, finished, following[0]))
     owners = by_slot(load(db, "claude", "session", start, end), "terminal")
     for since, until, data in load(db, "herdr", "agent", start, end):
