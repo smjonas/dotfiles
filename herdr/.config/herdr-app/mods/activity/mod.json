@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "title": "Activity",
+  "overlay": { "kind": "dialog", "width": 260, "height": 60 },
+  "palette": [{ "title": "Activity", "command": "mod.open", "args": { "name": "activity" }, "words": "time tracker day history dashboard agents waiting" }]
+}
