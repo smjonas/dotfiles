@@ -1,0 +1,20 @@
+[Unit]
+Description=Record local activity (window, input counts, herdr, Claude sessions)
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/activity record
+# Also waits for the desktop this way: without X it fails and tries again.
+Restart=always
+RestartSec=10
+Nice=10
+UMask=0077
+
+# Offline: only local (unix) sockets can be created, so no network, for this and everything it starts.
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+SystemCallArchitectures=native
+MemoryMax=600M
+
+[Install]
+WantedBy=default.target

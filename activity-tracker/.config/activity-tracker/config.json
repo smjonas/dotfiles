@@ -1,0 +1,21 @@
+{
+  "active_gap_seconds": 120,
+  "away_after_seconds": 600,
+  "passive_ok": ["meet\\.google\\.com", "teams\\.microsoft\\.com", "zoom", "youtube\\.com"],
+  "redact_params": "(?i)^(code|state|token|.*_token|.*secret.*|password|passwd|api_?key|key|sig|signature|x-amz-.*|session|sid|jwt|assertion|samlresponse)$",
+  "claude_dirs": {"host": "~/.claude", "container": "~/.claude-neocargo"},
+  "categories": [
+    {"category": "agents", "app": "herdr-app", "has_session": true},
+    {"category": "terminal", "app": "herdr-app|kitty|gnome-terminal"},
+    {"category": "code review", "url": "/-/merge_requests/|github\\.com/.+/pull/"},
+    {"category": "ci", "url": "/-/(pipelines|jobs)|github\\.com/.+/actions"},
+    {"category": "tickets", "host": "atlassian\\.net"},
+    {"category": "chat & mail", "host": "slack\\.com|mail\\.google|outlook|teams\\.microsoft", "app": null},
+    {"category": "chat & mail", "app": "slack|thunderbird|teams"},
+    {"category": "meetings", "host": "meet\\.google|zoom"},
+    {"category": "ai web", "host": "claude\\.(ai|com)|chatgpt\\.com"},
+    {"category": "local app", "host": "^(localhost|127\\.0\\.0\\.1)$"},
+    {"category": "editor", "app": "jetbrains|code|nvim"},
+    {"category": "web", "app": "firefox"}
+  ]
+}

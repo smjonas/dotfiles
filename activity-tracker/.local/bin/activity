@@ -1,0 +1,9 @@
+#!/usr/bin/python3
+"""activity: record and analyse what happens on this machine. See `activity --help`."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "activity-tracker"))
+from activity.cli import main  # noqa: E402
+
+sys.exit(main())

@@ -29,7 +29,7 @@ git clone --recurse-submodules git@github.com:smjonas/dotfiles.git ~/dotfiles
 cd ~/dotfiles
 
 echo "Installing dotfiles..."
-stow -S agents-config claude claude-resume cinnamon deps fonts git herdr intellij kitty misc nvim oh-my-zsh pulse-audio zellij
+stow -S activity-tracker agents-config claude claude-resume cinnamon deps fonts git herdr intellij kitty misc nvim oh-my-zsh pulse-audio zellij
 # Clear font cache
 fc-cache -f -v;
 
@@ -40,5 +40,8 @@ echo "Applying Cinnamon keyboard shortcuts (ctrl+alt+t opens Herdr, super+s open
 dconf load /org/cinnamon/desktop/keybindings/ < cinnamon/.config/cinnamon/keybindings.dconf
 
 sudo ./install-packages.sh
+
+echo "Starting the activity tracker..."
+systemctl --user enable --now activity-tracker
 
 echo "Dotfiles installation complete!"
