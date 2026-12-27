@@ -86,7 +86,7 @@ export function hit(view, fx, fy) {
     const bin = b.input.find((i) => i[0] <= at && i[0] + b.bin > at);
     if (!bin) return null;
     return found([bin[0], bin[0] + b.bin], g.tops.rows, `${clock(bin[0])} – ${clock(bin[0] + b.bin)}`,
-      [`${bin[1]} keys  ·  ${bin[2]} clicks  ·  ${bin[3]} scrolls`]);
+      [`${bin[1]} keys  ·  ${bin[2]} clicks  ·  scrolled ${span(bin[4])}`]);
   }
   const index = Math.floor((y - g.tops.rows) / ROW), s = g.rows[index];
   if (!s || y < g.tops.rows) return null;
@@ -228,8 +228,8 @@ function whereTo(view, t, b, narrow) {
       .child(barRow(t, name, ms / most, colorOf(t, b.colored, name), span(ms))))))
     .when(b.sites.length > 0, (c) => c
       .child(div().h(1).bg(t.border))
-      .child(siteRow(t, "Site", ["active", "no input", "scrolls", "keys"], t.dim))
-      .child(v_flex().children(b.sites.map((s) => siteRow(t, s.host, [span(s.active), span(s.quiet), `${s.scrolls}`, `${s.keys}`], t.foreground, colorOf(t, b.colored, s.category))))));
+      .child(siteRow(t, "Site", ["active", "no input", "scrolling", "keys"], t.dim))
+      .child(v_flex().children(b.sites.map((s) => siteRow(t, s.host, [span(s.active), span(s.quiet), span(s.scroll_ms), `${s.keys}`], t.foreground, colorOf(t, b.colored, s.category))))));
 }
 
 function siteRow(t, name, values, ink, color) {

@@ -10,6 +10,9 @@ import { button, dayKey, monthDay, shift, weekday } from "./kit.js";
 const REFRESH_MS = 30_000;
 const DAYS = 28;
 
+/** The `command` prop is for tests: the same program with made-up data. */
+const command = () => props()?.command ?? `${home()}/.local/bin/activity`;
+
 export default class Activity extends View {
   init(p, cx) {
     this.mode = "day"; this.day = props()?.day ?? p?.day ?? dayKey(new Date()); this.width = 1400;
@@ -17,9 +20,22 @@ export default class Activity extends View {
     this.handle = cx.focus_handle();
     if (props()?.overlay) return checking() ? undefined : this.openTab();
     this.load(cx);
+    cx.timer.every(300, () => this.takeKeys());
     cx.timer.every(REFRESH_MS, (cx) => {
       if (window()?.visible && this.onScreen() && (this.mode === "history" || this.day === dayKey(new Date()))) this.load(cx);
     });
+  }
+
+  /**
+   * Makes the keys work without a click first, when this becomes the focused pane: opened or come
+   * back to. Never otherwise, that would take the keyboard from a terminal or a dialog. A timer
+   * looks, because a tab isn't rendered while it's hidden.
+   */
+  takeKeys() {
+    const pane = focused()?.pane;
+    const mine = Boolean(pane) && panes().some((p) => p.mod === "activity" && p.pane === pane);
+    if (mine && !this.mine) this.handle.focus();
+    this.mine = mine;
   }
 
   openTab() {
@@ -40,14 +56,30 @@ export default class Activity extends View {
     cx.spawn(async (cx) => {
       let data = null, error = null;
       try {
-        const command = props()?.command ?? `${home()}/.local/bin/activity`; // `command`: made-up data for tests
-        const r = await exec(command, ["board", mode === "day" ? day : String(DAYS)]);
+        const r = await exec(command(), ["board", mode === "day" ? day : String(DAYS)]);
         if (r.code) throw new Error(r.stderr.trim().split("\n").pop() || `activity ended with ${r.code}`);
         data = JSON.parse(r.stdout);
       } catch (e) { error = String(e?.message ?? e); }
       if (mode !== this.mode || day !== this.day) return; // moved on meanwhile
       this.error = error;
       if (data) { this[mode === "day" ? "board" : "history"] = data; this.arrange(); }
+      cx.notify();
+    });
+  }
+
+  /** Reads the newest events in first; the recorder itself does that only every two minutes. */
+  refresh(cx) {
+    if (this.refreshing) return;
+    this.refreshing = true; cx.notify();
+    cx.spawn(async (cx) => {
+      let failed = null;
+      try {
+        const r = await exec(command(), ["refresh"]);
+        if (r.code) failed = r.stderr.trim().split("\n").pop() || `activity ended with ${r.code}`;
+      } catch (e) { failed = String(e?.message ?? e); }
+      this.refreshing = false;
+      if (failed) this.error = failed;
+      else this.load(cx);
       cx.notify();
     });
   }
@@ -82,9 +114,11 @@ export default class Activity extends View {
   }
 
   key(e, cx) {
+    if (e.modifiers?.control || e.modifiers?.alt || e.modifiers?.platform) return;
     if (e.key === "left") this.go(shift(this.day, -1), cx);
     else if (e.key === "right") this.go(shift(this.day, 1), cx);
     else if (e.key === "t") this.go(dayKey(new Date()), cx);
+    else if (e.key === "r" || e.key === "f5") this.refresh(cx);
     else if (e.key === "h") this.show(this.mode === "day" ? "history" : "day", cx);
     else return;
     cx.stop_propagation();
@@ -101,6 +135,7 @@ export default class Activity extends View {
         .child(button(t, "prev", "‹", "Day before (←)", false, (cx) => this.go(shift(this.day, -1), cx)))
         .child(button(t, "next", "›", "Day after (→)", false, (cx) => this.go(shift(this.day, 1), cx)))
         .child(button(t, "today", "Today", "Today (t)", false, (cx) => this.go(today, cx))))
+      .child(button(t, "refresh", this.refreshing ? "Refreshing…" : "↻ Refresh", "Read in the newest activity (r or F5)", false, (cx) => this.refresh(cx)))
       .child(div().w(8))
       .child(button(t, "day", "Day", "One day (h switches)", !history, (cx) => this.show("day", cx)))
       .child(button(t, "history", "History", "Last four weeks (h switches)", history, (cx) => this.show("history", cx)));
