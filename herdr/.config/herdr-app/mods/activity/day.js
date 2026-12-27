@@ -226,10 +226,10 @@ function whereTo(view, t, b, narrow) {
       .bg(view.picked === name ? t.selected : t.surface).hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => view.pick(name, cx))
       .child(barRow(t, name, ms / most, colorOf(t, b.colored, name), span(ms))))))
-    .when(b.sites.length > 0, (c) => c
+    .when(b.places.length > 0, (c) => c
       .child(div().h(1).bg(t.border))
-      .child(siteRow(t, "Site", ["active", "no input", "scrolling", "keys"], t.dim))
-      .child(v_flex().children(b.sites.map((s) => siteRow(t, s.host, [span(s.active), span(s.quiet), span(s.scroll_ms), `${s.keys}`], t.foreground, colorOf(t, b.colored, s.category))))));
+      .child(siteRow(t, "Site or program", ["active", "no input", "scrolling", "keys"], t.dim))
+      .child(v_flex().children(b.places.map((s) => siteRow(t, s.name, [span(s.active), span(s.quiet), span(s.scroll_ms), `${s.keys}`], t.foreground, colorOf(t, b.colored, s.category))))));
 }
 
 function siteRow(t, name, values, ink, color) {
