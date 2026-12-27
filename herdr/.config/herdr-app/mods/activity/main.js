@@ -3,7 +3,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { checking, closeOverlay, exec, focused, home, panes, props, run, settings, spaces, theme, window } from "herdr";
-import { dayView, hit, layoutDay } from "./day.js";
+import { REST, dayView, hit, layoutDay } from "./day.js";
 import { historyView, layoutHistory } from "./history.js";
 import { button, dayKey, monthDay, shift, weekday } from "./kit.js";
 
@@ -17,7 +17,7 @@ export default class Activity extends View {
   init(p, cx) {
     this.mode = "day"; this.day = props()?.day ?? p?.day ?? dayKey(new Date()); this.width = 1400;
     this.board = this.history = this.error = this.hover = null;
-    this.picked = null; // the one category in color, or null for all
+    this.picked = null; // the one category in color, REST for all without a color of their own, or null
     this.handle = cx.focus_handle();
     if (props()?.overlay) return checking() ? undefined : this.openTab();
     this.load(cx);
@@ -105,7 +105,10 @@ export default class Activity extends View {
   }
 
   pick(name, cx) { this.picked = this.picked === name ? null : name; this.arrange(); cx.notify(); }
-  greyed(category) { return this.picked !== null && this.picked !== category; }
+  greyed(category) {
+    if (this.picked === REST) return this.board.colored.includes(category);
+    return this.picked !== null && this.picked !== category;
+  }
   toggleRows(cx) { this.allRows = !this.allRows; this.hover = null; this.arrange(); cx.notify(); }
 
   /** Redraws only when the pointer reaches another item: a redraw covers the whole window. */

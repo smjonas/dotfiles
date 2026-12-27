@@ -7,6 +7,8 @@ import { boxes, card, clock, colorOf, faded, legend, painted, span, swatch } fro
 
 const AXIS = 22, RIBBON = 38, INPUT = 34, ROW = 24, GAP = 12;
 const MAX_ROWS = 12;
+/** Picks what the legend sums up as "other": every category without a color of its own. */
+export const REST = "\0rest";
 const NARROW = 1000;
 const labelWidth = (view) => (view.width < NARROW ? 170 : 280);
 const plotWidth = (view) => view.width - 90 - labelWidth(view); // less the page's and the card's padding
@@ -34,7 +36,7 @@ export function layoutDay(view, t) {
     const quiet = f[2] === "quiet";
     const key = `${color}|${quiet}|${off}`;
     if (!byFill.has(key)) byFill.set(key, { off, fill: faded(color, (quiet ? 0.35 : 1) * (off ? 0.3 : 1)), list: [] });
-    const draw = view.picked === f[3] ? picked : box;
+    const draw = view.picked && !off ? picked : box;
     byFill.get(key).list.push(quiet ? draw(f[0], f[1], tops.ribbon + RIBBON * 0.35, RIBBON * 0.3) : draw(f[0], f[1], tops.ribbon, RIBBON));
   }
   for (const { fill, list } of [...byFill.values()].sort((p, q) => q.off - p.off)) layers.push([boxes(list), fill]);
@@ -176,14 +178,21 @@ function timeline(view, t, b) {
       .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => view.toggleRows(cx))
       .child(view.allRows ? "Show the busiest sessions only" : `Show ${g.hidden} more sessions`)))
     .child(h_flex().flex_wrap().gap(16).pt(2).text_size(11.5)
-      .children(shown.map((c) => legend(t, view.greyed(c) ? faded(t.dim, 0.3) : colorOf(t, b.colored, c), c)))
-      .when(others, (el) => el.child(legend(t, view.picked && b.colored.includes(view.picked) ? faded(t.dim, 0.3) : t.dim, "other")))
+      .children(shown.map((c) => pickable(view, t, c, legend(t, view.greyed(c) ? faded(t.dim, 0.3) : colorOf(t, b.colored, c), c))))
+      .when(others, (el) => el.child(pickable(view, t, REST, legend(t, b.colored.includes(view.picked) ? faded(t.dim, 0.3) : t.dim, "other"))))
       .when(b.sessions.length > 0, (el) => el
         .when(b.focus.length > 0, (l) => l.child(div().w(1).h(14).bg(t.border)))
         .child(legend(t, colorOf(t, b.colored, "agents"), "Claude works"))
         .when(b.recorded, (l) => l.child(legend(t, t.blocked, "waits, you haven't looked", 3)))
         .child(legend(t, faded(t.blocked, 0.35), "waits for your reply", 3))
         .when(b.recorded, (l) => l.child(legend(t, faded(t.foreground, 0.75), "in front of you", 2)))));
+}
+
+/** A legend entry that does the same as the category's row in "Where your time went". */
+function pickable(view, t, name, entry) {
+  return div().id(`legend-${name === REST ? "rest" : name}`).px(6).py(3).mx(-6).my(-3).rounded(6).cursor_pointer()
+    .bg(view.picked === name ? t.selected : t.surface).hover((s) => s.bg(t.hover))
+    .on_click((_e, cx) => view.pick(name, cx)).child(entry);
 }
 
 /** A running session is a link to its terminal. */
