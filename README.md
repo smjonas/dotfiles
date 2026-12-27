@@ -10,3 +10,6 @@ Simply run
 ```
 bash <(curl -s https://raw.githubusercontent.com/smjonas/dotfiles/main/install.sh)
 ```
+
+## Activity tracker
+Records locally which apps, sites and Claude sessions I spend time on, and shows it in herdr. Setup and usage: [activity-tracker](activity-tracker/README.md).

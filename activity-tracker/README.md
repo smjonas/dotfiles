@@ -12,8 +12,31 @@ activity forget "2026-12-28 14:00" "2026-12-28 15:00"
 activity board                a day as JSON to draw; `activity board 28`: the last 28 days
 ```
 
-Install: `stow -S activity-tracker`, then `systemctl --user enable --now activity-tracker`. Needs
-`python3-xlib`. Restart the service after changing the recorder or a source.
+## Setup
+
+On a new machine, `~/dotfiles/install.sh` does all of this. With the dotfiles already in place:
+
+```
+sudo apt install python3-xlib
+cd ~/dotfiles && stow -S activity-tracker herdr
+systemctl --user daemon-reload
+systemctl --user enable --now activity-tracker
+```
+
+Once is enough: it starts at every login. `herdr` brings the Activity tab (ctrl-shift-a).
+
+Is it running? The first line of `activity status` says `recording`, `paused` (`activity resume`
+continues) or `not running`. Below it, `system / running` and `window / focus` should be seconds old;
+`input` only changes when I type, click or scroll. If it isn't running:
+
+```
+systemctl --user status activity-tracker
+journalctl --user -u activity-tracker -n 20
+```
+
+- Needs X11 (not Wayland). The lock screen is only noticed on Cinnamon, URLs only come from Firefox.
+- The database isn't in the dotfiles: each machine has its own, and starts with the Claude logs it has.
+- After changing the recorder or a source: `systemctl --user restart activity-tracker`.
 
 ## Privacy
 
