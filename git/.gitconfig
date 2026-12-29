@@ -38,3 +38,5 @@
     path = ~/work/.gitconfig
 [includeIf "gitdir:~/**/neocargo/**"]
     path = ~/work/.gitconfig
+[includeIf "gitdir:~/dotfiles/"]
+    path = ~/dotfiles/dotfiles.gitconfig
